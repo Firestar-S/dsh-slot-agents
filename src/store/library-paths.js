@@ -1,4 +1,3 @@
-import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
 /** Native asset packages and per-root runtime records share one workspace library. */
@@ -11,12 +10,6 @@ const text = (value, label) => {
 };
 export function libraryRoot(workspace) {
   const root = text(workspace, 'workspace');
-  // Development checkouts can sit beside the workspace. Accept both the current
-  // repository name and the pre-publication local name.
-  for (const name of ['dsh-slot-agents', 'slot-agents']) {
-    const checkout = join(root, name);
-    if (existsSync(join(checkout, '.git')) && existsSync(join(checkout, 'src', 'store', 'library-paths.js'))) return join(checkout, LIBRARY_ROOT_NAME);
-  }
   return join(root, LIBRARY_ROOT_NAME);
 }
 export function libraryCategoryDir(workspace, category) {

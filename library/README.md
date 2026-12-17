@@ -1,6 +1,6 @@
 # Native asset library
 
-可复用资产与任务运行记录分开存放。运行时默认使用工作区下的 `library/`；在开发用的源码 checkout 布局中，[library-paths.js](<../src/store/library-paths.js>) 也可以定位到旁边的 `dsh-slot-agents/library/`。
+可复用资产与任务运行记录分开存放。运行时始终使用当前会话工作区下的 `library/`，由 [library-paths.js](<../src/store/library-paths.js>) 定位；它不会自动改用旁边插件源码 checkout 的 `library/`。
 
 ```text
 library/
