@@ -3,13 +3,18 @@ import { ROLE } from '../core/roles.js';
 import { NATIVE_TOOLS } from '../core/taxonomy.js';
 import { moduleLimits } from '../module/spec.js';
 import { policyApprovalFor, stageOf } from '../module/review-policy.js';
+import { agentToolDefinitions } from './agent-tools.js';
 
 const token = task => ({ revision: task.revision, hash: task.hash });
 /** Host-authored capability data, not another role's context or an authority grant. */
 export function nativeToolContracts(root, names = []) {
   const requested = new Set(names.filter(name => NATIVE_TOOLS.has(name)));
   if (!requested.size) return [];
-  const catalog = root.nativeToolCatalog ?? root.agent?.ctx?.tools?.schemas?.(root.agent) ?? [];
+  let catalog = root.nativeToolCatalog;
+  if (!catalog) {
+    try { catalog = root.agent ? agentToolDefinitions(root.agent) : []; }
+    catch { catalog = []; }
+  }
   return catalog
     .filter(tool => requested.has(tool.name))
     .map(({ name, description, parameters }) => clone({ name, description, parameters }));

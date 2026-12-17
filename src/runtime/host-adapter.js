@@ -1,19 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { ROLE, ALL_ROLES } from '../core/roles.js';
+import { agentToolNames } from './agent-tools.js';
 
 const ROLES = new Set(ALL_ROLES);
 const FORBIDDEN = new Set(['subagent', 'subagent_fork', 'send_message', 'interrupt_agent']);
 // Coordinator interacts only with the user, roles and native module management.
 // Even file discovery/reading belongs to subordinate roles, not the root session.
 const ROOT_NATIVE_ALLOW = new Set(['ask_user_question']);
-
-/** DSH 0.2 exposed tool schemas(); DSH 0.3 exposes registry entries through getAll(). */
-function toolNames(agent) {
-  const tools = agent?.ctx?.tools;
-  if (typeof tools?.getAll === 'function') return tools.getAll(agent).map(tool => tool.name);
-  if (typeof tools?.schemas === 'function') return tools.schemas(agent).map(tool => tool.name);
-  throw new Error('Agent tool registry is unavailable');
-}
 
 /** A dependency-free equivalent of dsh-llm's createUserMessage(text). */
 export function createUserMessage(text) {
@@ -160,7 +153,7 @@ export class HostAdapter {
   }
 
   _assertSchemas(row) {
-    const names = toolNames(row.agent);
+    const names = agentToolNames(row.agent, this.ctx.tools);
     const actual = new Set(names);
     // A narrowed Agent shows only the native tools the signed task granted, plus its
     // own role tools. `row.expected` stays the full ceiling for the guard, so hiding a
@@ -239,7 +232,7 @@ export class HostAdapter {
     }
     // Keep EMPTY allow: []: omitting it would expose all inherited tools. The root
     // retains only user questions; file work belongs to subordinate roles.
-    const available = new Set(toolNames(agent));
+    const available = new Set(agentToolNames(agent, this.ctx.tools));
     const rootNative = row.nativeRoot ? [...ROOT_NATIVE_ALLOW].filter(name => available.has(name)) : [];
     row.effects.push(actx.tools.restrict({ allow: [...row.nativeNames, ...rootNative] }));
     row.effects.push(actx.systemPrompt.section({

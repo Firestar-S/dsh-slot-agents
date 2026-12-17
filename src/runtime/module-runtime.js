@@ -6,6 +6,7 @@ import { clone, canonical } from '../store/canonical.js';
 import { ROLE } from '../core/roles.js';
 import { normalizeDisplayName } from '../core/names.js';
 import { HostAdapter } from './host-adapter.js';
+import { waitForAgentToolDefinitions } from './agent-tools.js';
 import { compactNotice } from './model-projection.js';
 import { TaskContext } from './task-context.js';
 import { taskArchivePreview, archiveTask, confirmTask } from './task-archive.js';
@@ -355,7 +356,9 @@ export class ModuleRuntime {
       await this.prepareFixedContext(root, coordinator);
       // Capture contracts before Coordinator loses native file tools. These are
       // read-only Host-authored metadata for planning, not executable grants.
-      root.nativeToolCatalog = (agent.ctx?.tools?.schemas?.(agent) ?? []).filter(tool => nativeExecutionTools.has(tool.name)).map(({ name, description, parameters }) => clone({ name, description, parameters }));
+      const toolRegistry = this.ctx.tools;
+      const nativeCatalog = toolRegistry?.getAll || toolRegistry?.schemas ? await waitForAgentToolDefinitions(agent, toolRegistry) : [];
+      root.nativeToolCatalog = nativeCatalog.filter(tool => nativeExecutionTools.has(tool.name)).map(({ name, description, parameters }) => clone({ name, description, parameters }));
       coordinator.row = await this.adapter.setupExisting(agent, this.options(root, coordinator));
       admitted.push(coordinator.row);
       root.coordinator = coordinator;

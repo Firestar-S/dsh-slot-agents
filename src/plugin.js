@@ -7,16 +7,9 @@ import { AssetLibrary } from './module/assets.js';
 import { createSupervisedModuleSpec, normalizeModuleSpec } from './module/spec.js';
 import { installModuleDashboard } from './dashboard/module-server.js';
 import { NATIVE_TOOL_NAMES } from './core/taxonomy.js';
+import { waitForAgentToolNames } from './runtime/agent-tools.js';
 
 export const inject = ['commands', 'agents', 'agentPresets', 'storageDomain', 'systemPrompt', 'tools', 'permissionPresets', 'approval', 'timer', 'sessionQuery'];
-
-/** DSH 0.2 exposed tool schemas(); DSH 0.3 exposes registry entries through getAll(). */
-function agentToolNames(agent) {
-  const tools = agent?.ctx?.tools;
-  if (typeof tools?.getAll === 'function') return tools.getAll(agent).map(tool => tool.name);
-  if (typeof tools?.schemas === 'function') return tools.schemas(agent).map(tool => tool.name);
-  throw new Error('Agent tool registry is unavailable');
-}
 let activeRuntime = null;
 export function currentRuntime() { return activeRuntime; }
 
@@ -95,7 +88,7 @@ export async function apply(ctx) {
     const preset = await ctx.agentPresets.resolve('slot-agents-worker').catch(() => undefined);
     if (preset?.broken) throw new Error(`Slot Agents preset unavailable: ${preset.broken}`);
     if (!presetAgent(agent)) await ctx.agentPresets.select(agent, 'slot-agents-worker');
-    if (agentToolNames(agent).some(name => ['subagent', 'subagent_fork'].includes(name))) throw new Error('Generic delegation tools remain installed; create a new Slot Agents preset session');
+    if ((await waitForAgentToolNames(agent, ctx.tools)).some(name => ['subagent', 'subagent_fork'].includes(name))) throw new Error('Generic delegation tools remain installed; create a new Slot Agents preset session');
     return runtime.initialize(agent, module);
   });
   const restore = agent => serializedStart(agent, async () => {
@@ -106,7 +99,7 @@ export async function apply(ctx) {
     if (presetAgent(agent) && agent.status === 'idle' && !started(agent)) {
       // Inline here rather than recursively waiting on this same start promise.
       const module = defaultRootModule();
-      if (agentToolNames(agent).some(name => ['subagent', 'subagent_fork'].includes(name))) throw new Error('Generic delegation tools remain; use a new Slot Agents session');
+      if ((await waitForAgentToolNames(agent, ctx.tools)).some(name => ['subagent', 'subagent_fork'].includes(name))) throw new Error('Generic delegation tools remain; use a new Slot Agents session');
       return runtime.initialize(agent, module);
     }
   });

@@ -147,7 +147,16 @@ try {
   });
   handle = await ctx.agents.create({ sessionId: `session-${randomUUID()}`, meta: { cwd: workspace, agentPreset: 'slot-agents-worker' }, agentOptions: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort },
     setup: async (actx, agent) => { await ctx.agentPresets.mount(actx, 'slot-agents-worker'); ctx.permissionPresets.set(agent.session, 'workspace-write'); } });
-  root = runtime.root(String(handle.agent.id)); report.rootId = root.id;
+  const rootDeadline = Date.now() + 5000;
+  for (;;) {
+    try { root = runtime.root(String(handle.agent.id)); break; }
+    catch (error) {
+      if (error.message !== 'Native module root not initialized' || Date.now() >= rootDeadline) throw error;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+  }
+  report.rootId = root.id;
+  report.nativeToolCatalog = root.nativeToolCatalog.map(tool => tool.name);
   report.roleModels = [...runtime.members.values()].map(member => ({ id: member.id, role: member.role, route: member.row.agent.model.current() }));
   if (report.roleModels.some(row => row.route?.provider !== 'deepseek-official' || !row.route?.model)) throw new Error('A real admitted role has no DeepSeek model route');
   // Register every shipped package tool in the REAL Host registry. This is free
