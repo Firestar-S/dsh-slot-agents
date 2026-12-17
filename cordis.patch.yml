@@ -1,0 +1,22 @@
+- insert:
+    - id: preset-slot-agents-worker
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: slot-agents-worker
+        name: Slot Agents（模块团队）
+        description: 原生 module 多实例与重复调用；六类角色隔离，独立审阅和编制。
+        order: 20
+        plugins:
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+    - id: slot-agents
+      name: 'dsh-slot-agents'
+      config: {}

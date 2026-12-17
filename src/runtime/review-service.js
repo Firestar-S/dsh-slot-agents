@@ -1,0 +1,108 @@
+import { clone } from '../store/canonical.js';
+import { ROLE } from '../core/roles.js';
+import { NATIVE_TOOLS } from '../core/taxonomy.js';
+import { moduleLimits } from '../module/spec.js';
+import { policyApprovalFor, stageOf } from '../module/review-policy.js';
+
+const token = task => ({ revision: task.revision, hash: task.hash });
+/** Host-authored capability data, not another role's context or an authority grant. */
+export function nativeToolContracts(root, names = []) {
+  const requested = new Set(names.filter(name => NATIVE_TOOLS.has(name)));
+  if (!requested.size) return [];
+  const catalog = root.nativeToolCatalog ?? root.agent?.ctx?.tools?.schemas?.(root.agent) ?? [];
+  return catalog
+    .filter(tool => requested.has(tool.name))
+    .map(({ name, description, parameters }) => clone({ name, description, parameters }));
+}
+
+export class ReviewService {
+  constructor(ports) { this.ports = ports; }
+
+  /** Port metadata for the review projection: names, declared types and carriers,
+   * never inline secret values. This replaces the old all-or-nothing redaction. */
+  inputsSummary(root, task, instance) {
+    const values = task.definition.context?.inputs ?? {};
+    const ports = instance?.module?.interface?.inputs ?? {};
+    return Object.fromEntries(Object.entries(values).map(([name, value]) => {
+      const kind = value?.kind ?? 'inline';
+      return [name, { type: ports[name]?.type ?? null, kind,
+        ...(kind === 'reference' ? { ref: clone(value.ref) } : {}),
+        ...(kind === 'handle' ? { handleType: ports[name]?.type ?? null } : {}) }];
+    }));
+  }
+  /** Ledger-derived progress for one call: never the Supervisor's own prose. */
+  progressLedger(root, call) {
+    const work = (call.assignments ?? []).filter(assignment => assignment.operation === 'work').map(assignment => {
+      let summary = null;
+      try { summary = root.ledger.getTask(assignment.taskId).result?.summary ?? null; } catch { /* archived task */ }
+      return { taskId: assignment.taskId, position: assignment.position ?? null, status: assignment.status,
+        ...(assignment.superseded ? { supersededReason: assignment.superseded.reason } : {}),
+        ...(summary ? { summary: String(summary).slice(0, 400) } : {}) };
+    });
+    const children = root.record.moduleCalls.filter(child => child.parentCallId === call.id).map(child => ({
+      callId: child.id, status: child.status, acceptance: child.acceptance,
+      ...(child.result?.summary ? { summary: String(child.result.summary).slice(0, 400) } : {}),
+    }));
+    return { scope: call.scope ?? 'final', planRevisions: call.planRevisions ?? 0, reviewRejections: call.reviewRejections ?? 0,
+      work, children, ...(call.planHistory?.length ? { adjustments: clone(call.planHistory) } : {}),
+      ...(call.reviewFocus?.length ? { verificationFocus: clone(call.reviewFocus) } : {}) };
+  }
+  currentDivergence(call) {
+    const assignment = (call.assignments ?? []).find(item => item.status === 'awaiting-decision' && item.divergence);
+    if (assignment) return clone(assignment.divergence);
+    return call.divergences?.length ? clone(call.divergences.at(-1)) : null;
+  }
+  async requestReview(root, supervisor, task, assignment, payload) {
+    const reviewer = this.ports.roleMember(root, supervisor.instanceId, ROLE.Reviewer);
+    if (!reviewer) throw new Error('Independent Reviewer unavailable');
+    const call = root.registry.callRecord(assignment.callId);
+    const instance = root.registry.instance(call.instanceId);
+    const redact = definition => {
+      const { inputs: _inputs, bindings: _bindings, ...context } = definition.context ?? {};
+      return { ...definition, context };
+    };
+    const original = { objective: call.objective, constraints: call.constraints, acceptance: call.acceptanceCriteria, outputContract: call.outputContract };
+    const extra = { ...payload };
+    if (extra.provisioning) extra.provisioning = redact(extra.provisioning);
+    const divergence = this.currentDivergence(call);
+    const reviewInputs = { original, definition: redact(task.definition), subject: { taskId: task.id, ...token(task) }, ...extra,
+      ...(assignment.operation === 'instantiate' ? { instantiateScope: {
+        moduleRef: task.definition.context?.moduleRef ?? null,
+        note: 'Instantiate review covers the exact module reference, bindings, composition and depth/seat limits only. The child objective/constraints/acceptance are carried by the call that invokes the instance; their absence on the instance definition is not objective-drift or constraint-violation.',
+      } } : {}),
+      stage: stageOf(assignment.operation),
+      inputsSummary: this.inputsSummary(root, task, instance),
+      progressLedger: this.progressLedger(root, call),
+      ...(divergence ? { divergence } : {}),
+      executionToolContracts: (() => {
+        const executionTools = task.definition.context?.executionTools ?? [];
+        const workerId = assignment.workerId ?? assignment.targetAgentId;
+        const seat = workerId ? this.ports.member(workerId) : null;
+        const packageContracts = (seat?.packageTools ?? [])
+          .filter(tool => executionTools.includes(tool.name))
+          .map(tool => ({ kind: 'package', name: tool.name, description: tool.description ?? '', parameters: tool.parameters ?? tool.schema ?? null }));
+        return [...nativeToolContracts(root, executionTools), ...packageContracts];
+      })() };
+    this.ports.enqueue(root, reviewer, { ...assignment, purpose: 'review', taskId: task.id, ...token(task), ownerId: supervisor.id },
+      { objective: 'Review the exact proposed work against its original call', inputs: reviewInputs }, 'call', { id: supervisor.id, role: ROLE.Supervisor });
+  }
+  /**
+   * One gate for reviewed dispatch. A deterministic policy may sign the task
+   * without a model Reviewer; every other assignment is sent to the bound
+   * Reviewer. The returned status is what the planning tool reports back.
+   */
+  async reviewGate(root, member, task, assignment, payload = {}) {
+    const call = root.registry.callRecord(assignment.callId);
+    const instance = root.registry.instance(call.instanceId);
+    const limits = moduleLimits(instance.module);
+    const reviewAssignment = { ...assignment, purpose: 'review', taskId: task.id, ...token(task), ownerId: member.id };
+    const policy = policyApprovalFor({ operation: assignment.operation, limits, bounds: payload.bounds });
+    if (!policy) {
+      await this.requestReview(root, member, task, assignment, payload);
+      return { status: 'awaiting-review' };
+    }
+    await root.ledger.policyApprove(task.id, token(task), policy);
+    await this.ports.settleApproved(root, reviewAssignment, { verdict: 'approve' });
+    return { status: 'approved', policy: policy.id };
+  }
+}

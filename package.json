@@ -1,0 +1,87 @@
+{
+  "name": "dsh-slot-agents",
+  "version": "0.6.0",
+  "license": "MIT",
+  "author": "firestars",
+  "type": "module",
+  "description": "Native multi-agent module teams for DeepSeek Harness with isolated roles and reviewed calls",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "agents",
+    "multi-agent",
+    "orchestration"
+  ],
+  "exports": {
+    ".": "./src/plugin.js",
+    "./client": "./dist/client.js",
+    "./core": "./src/index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "src",
+    "dist/client.js",
+    "docs",
+    "locale",
+    "icon.svg",
+    "library/README.md",
+    "library/skill",
+    "library/module",
+    "library/document",
+    "library/task-record/README.md",
+    "scripts/build-dashboard.mjs",
+    "scripts/migrate-modules.mjs",
+    "scripts/seed-modules.mjs",
+    "scripts/doctor.mjs",
+    "cordis.patch.yml",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "dependencies": {
+    "zod": "4.6.5"
+  },
+  "engines": {
+    "node": ">=24.22.3",
+    "dsh": "^0.3.0-rc.2"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "scripts": {
+    "bench:runtime": "node scripts/bench-runtime.mjs",
+    "bench:history": "node scripts/bench-history.mjs",
+    "build": "node scripts/build-dashboard.mjs",
+    "prepack": "node scripts/check-pack.mjs && npm run build",
+    "test": "node scripts/verify-summary.mjs test -- node --test \"test/**/*.test.js\"",
+    "test:module": "node scripts/verify-summary.mjs module -- node --test test/module/*.test.js",
+    "test:integration": "node scripts/verify-summary.mjs integration -- node --test test/module/runtime.test.js test/module/plugin.test.js test/module/dashboard.test.js",
+    "test:persistence": "node scripts/verify-summary.mjs persistence -- node --test test/module/store.test.js test/store/*.test.js",
+    "module:seed": "node scripts/seed-modules.mjs",
+    "module:migrate": "node scripts/migrate-modules.mjs",
+    "check:boundaries": "node scripts/check-boundaries.mjs",
+    "check:pack": "node scripts/check-pack.mjs",
+    "verify": "node scripts/check-boundaries.mjs && node scripts/check-pack.mjs && npm test",
+    "accept": "node scripts/verify-summary.mjs accept -- node --test test/module/conversation.test.js test/module/runtime.test.js",
+    "doctor": "node scripts/doctor.mjs",
+    "clean:tmp": "node scripts/clean-tmp.mjs",
+    "accept:host": "node scripts/accept-real-host.mjs",
+    "accept:live": "node scripts/accept-real-host.mjs --live"
+  },
+  "devDependencies": {
+    "playwright": "^1.65.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  }
+}

@@ -1,0 +1,1 @@
+{"description":"Second document fixture for instance-binding isolation tests.","format":"slot-agents/document","id":"slot-agents-test-brief-alt","tags":["test","brief","document-qa"],"text":"# Slot Agents 备用简报\n\n负责人：Backup QA\n截止时间：2026-12-08 12:00\n关键结论：这份备用文档只用于验证同一模块在不同文档绑定下的隔离。\n","title":"Slot Agents 备用简报","version":1}

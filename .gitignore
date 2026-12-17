@@ -1,0 +1,24 @@
+node_modules/
+.slot-agents/
+*.log
+*.tgz
+coverage/
+tmp/
+.nyc_output/
+.DS_Store
+*.tmp
+*.swp
+.*.swp
+*.tmp-*
+# Local credentials and package-manager configuration.
+.env
+.env.*
+!.env.example
+.npmrc
+# Runtime task records are workspace data, not package sources.
+library/task-record/*
+!library/task-record/README.md
+# Quarantined assets are local audit data, not package sources.
+library/.trash/
+# Local build output that predates the dist/ layout.
+lib/
