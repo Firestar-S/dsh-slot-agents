@@ -1594,6 +1594,55 @@ export class ModuleRuntime {
     return { known: true, ...usage };
   }
   routingCeiling() { return 0.5; }
+  /**
+   * Remove archived task context inside the Coordinator's next real step.
+   * developer/message is a Host step event; writing it while the Coordinator is
+   * idle produces a persisted log that the Host rejects on reload. The archive
+   * operation itself no longer touches the session, so this runs just before
+   * the next model request with the open turn/step supplied by the Host.
+   */
+  async flushArchivedTaskContext(rootId, position) {
+    const root = this.roots.get(String(rootId));
+    if (!root || this.closed) return { status: 'idle', cleaned: 0 };
+    if (!Number.isSafeInteger(position?.turn) || position.turn < 1 ||
+        !Number.isSafeInteger(position?.step) || position.step < 1) {
+      return { status: 'failed', reason: 'An open Host turn and step are required to clear archived task context' };
+    }
+    const pending = () => (root.context?.state.tasks ?? []).filter(task =>
+      task.state === 'archived' && task.contextClearedAt == null);
+    if (!pending().length) return { status: 'idle', cleaned: 0 };
+    try {
+      let cleaned = 0;
+      await this.serial(root.id, async () => {
+        if (this.closed) return;
+        for (const listed of pending()) {
+          const task = root.context.task(listed.id);
+          if (task.state !== 'archived' || task.contextClearedAt != null) continue;
+          const query = this.ctx.sessionQuery ?? this.ctx.get?.('sessionQuery');
+          if (!query?.readSurface) throw new Error('Session surface query is unavailable');
+          const surface = await query.readSurface(String(root.agent.session.id));
+          const nodes = surface?.events;
+          if (!Array.isArray(nodes)) throw new Error('Invalid session surface');
+          const plan = root.context.planArchived(root.agent.session, task.id, nodes);
+          if (plan.runs.length) {
+            root.context.replaceRuns(root.agent.session, plan, plan.runs.map(() => randomUUID()), nodes, position);
+          }
+          task.contextClearedAt = Date.now();
+          cleaned += 1;
+        }
+        if (cleaned) {
+          if (root.record.taskContextCleanup !== undefined) delete root.record.taskContextCleanup;
+          await this.save(root);
+        }
+      });
+      return { status: cleaned ? 'done' : 'idle', cleaned };
+    } catch (error) {
+      root.record.taskContextCleanup = { status: 'failed', reason: String(error?.message ?? error).slice(0, 500), at: Date.now() };
+      try { await this.save(root); } catch { /* preserve the cleanup failure for the next request */ }
+      console.error('[slot-agents module] archived task context cleanup failed', error);
+      return { status: 'failed', reason: String(error?.message ?? error).slice(0, 500) };
+    }
+  }
   async taskArchivePreview(rootId, taskId) { return taskArchivePreview(this.archivePorts, rootId, taskId); }
   archiveTask(rootId, options, actor) { return archiveTask(this.archivePorts, rootId, options, actor); }
   confirmTask(rootId, options, actor) { return confirmTask(this.archivePorts, rootId, options, actor); }

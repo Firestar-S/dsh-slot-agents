@@ -107,12 +107,19 @@ export async function apply(ctx) {
     const id = String(agent.id);
     if (isRoleSession(id) || gates.has(agent)) return;
     gates.add(agent);
-    gateDisposers.push(agent.ctx.on('agent/request', async (_request, next) => {
+    gateDisposers.push(agent.ctx.on('agent/request', async (request, next) => {
       if (closed) return next();
       if (!isRoleSession(id)) {
         if (starts.has(id) || !runtime.roots.has(id)) await restore(agent);
         if (!closed && !runtime.roots.has(id) && presetAgent(agent)) {
           await initialize(agent, undefined, { beforeRequest: true });
+        }
+        // Archived task context is retired inside this open step, before the
+        // model request is assembled. Doing it at archive time would write a
+        // developer/message outside any turn/step and corrupt the stored log.
+        if (runtime.roots.has(id)) {
+          try { await runtime.flushArchivedTaskContext(id, request); }
+          catch (error) { console.error('[slot-agents module] archived context cleanup before request failed', error); }
         }
       }
       return next();

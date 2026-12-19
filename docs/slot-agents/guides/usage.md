@@ -70,7 +70,7 @@ call_module({
 
 ### 4.1 归档任务与项目组追回
 
-归档任务时，在移除 Coordinator 上下文之前写入结构化摘要：`title / objective / tags / outputs / instanceAliases / moduleRefs / callIds / instanceIds / archivedAt / provenance`。
+归档任务时写入结构化摘要：`title / objective / tags / outputs / instanceAliases / moduleRefs / callIds / instanceIds / archivedAt / provenance`。Coordinator 上下文在下一次 Coordinator 模型请求打开的 step 内、请求组装前移除；归档本身不改写空闲会话日志。
 
 - `clerk_task_search({query,since?})` 只扫本 root 的归档摘要，**不扫 session 内容**；无 `summary` 的旧归档任务保留，不再自动删除；旧 root 如无法加载，建议新建 Slot Agents 根会话。
 - `clerk_task_read({taskId})` 返回任务、调用、实例、内部轮次（含 `boundAgentId`）和 `transcriptRefs`。它只读，不激活、不执行。

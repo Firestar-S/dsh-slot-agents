@@ -19,7 +19,7 @@ test('human archive removes original request, details and final answer without a
   h.emit('assistant/message', { message: { content: [{ type: 'text', text: 'PRIVATE_RESULT' }] } }); h.emit('turn/end', { turn: 1 });
   const plan = h.context.plan(h.session, id, h.events);
   assert.equal(plan.seqs.length, 2);
-  h.context.apply(h.session, plan, h.events);
+  h.context.apply(h.session, plan, h.events, { turn: 2, step: 1 });
   assert.doesNotMatch(JSON.stringify(h.events), /PRIVATE_REQUEST|PRIVATE_RESULT/);
   assert.match(JSON.stringify(h.events), /GLOBAL/);
   assert.equal(h.context.task(id).state, 'archived');
@@ -92,18 +92,41 @@ test('mixed task turn reconstructs only OTHER active routing task, later archive
   h.turn(2, 'KEEP_B'); const b = h.context.current()[0]; h.context.state.turns.at(-1).taskIds.push(a);
   h.emit('developer/message', { message: { source: { kind: 'acceptance-fixture' }, content: [{ type: 'text', text: 'KEEP_B_DETAIL' }] } });
   h.emit('turn/end', { turn: 2 });
-  h.context.apply(h.session, h.context.plan(h.session, a, h.events), h.events);
+  h.context.apply(h.session, h.context.plan(h.session, a, h.events), h.events, { turn: 3, step: 1 });
   assert.doesNotMatch(JSON.stringify(h.events), /ARCHIVE_A_SECRET|KEEP_B_DETAIL/);
   // Only B's opaque routing card remains; it carries no task business text.
   const rebuilt = JSON.stringify(h.events); assert.match(rebuilt, /Active routing tasks/); assert.doesNotMatch(rebuilt, /KEEP_B/);
-  h.context.apply(h.session, h.context.plan(h.session, b, h.events), h.events);
+  h.context.apply(h.session, h.context.plan(h.session, b, h.events), h.events, { turn: 4, step: 1 });
   assert.doesNotMatch(JSON.stringify(h.events), /KEEP_B/);
+});
+test('archived task context commits only with an open Host turn and step, keeping another active task card', () => {
+  const h = fixture(); h.turn(1, 'ARCHIVE_A'); const a = h.context.current()[0]; h.emit('turn/end', { turn: 1 });
+  h.turn(2, 'KEEP_B'); const b = h.context.current()[0]; h.context.state.turns.at(-1).taskIds.push(a);
+  h.emit('turn/end', { turn: 2 });
+  h.context.task(a).state = 'archived'; h.context.task(a).archivedAt = 1000;
+  const plan = h.context.planArchived(h.session, a, h.events);
+  assert.equal(plan.seqs.length, 2);
+  // A missing position must fail before any session event is appended.
+  assert.throws(() => h.context.replaceRuns(h.session, plan, plan.runs.map((_, index) => `replace-${index}`), h.events),
+    /open Host turn and step/);
+  h.context.replaceRuns(h.session, plan, plan.runs.map((_, index) => `replace-${index}`), h.events, { turn: 3, step: 1 });
+  const replacement = h.events.find(event => event.type === 'developer/message');
+  assert.equal(replacement.data.turn, 3); assert.equal(replacement.data.step, 1);
+  assert.doesNotMatch(JSON.stringify(h.events), /ARCHIVE_A|KEEP_B/);
+  assert.match(JSON.stringify(h.events), /Active routing tasks/);
+  // Archiving B later removes its routing card. A replacement card owned by an
+  // active task is not itself claimed by A's archived ownership.
+  h.context.task(b).state = 'archived'; h.context.task(b).archivedAt = 1001;
+  const next = h.context.planArchived(h.session, b, h.events);
+  assert.equal(next.seqs.length, 1);
+  h.context.replaceRuns(h.session, next, ['replace-b'], h.events, { turn: 4, step: 1 });
+  assert.doesNotMatch(JSON.stringify(h.events), /Active routing tasks|KEEP_B/);
 });
 test('stale preview and open turn refuse destructive mutation', () => {
   const h = fixture(); h.turn(1, 'A'); const a = h.context.current()[0];
   assert.throws(() => h.context.plan(h.session, a, h.events), /finish/); h.emit('turn/end', { turn: 1 });
   const plan = h.context.plan(h.session, a, h.events); h.session.surface.contentGeneration++;
-  assert.throws(() => h.context.apply(h.session, plan, h.events), /changed/);
+  assert.throws(() => h.context.apply(h.session, plan, h.events, { turn: 2, step: 1 }), /changed/);
 });
 
 test('two-stage mixed archive after a crash recovers through the previous replacement chain', () => {
@@ -114,7 +137,7 @@ test('two-stage mixed archive after a crash recovers through the previous replac
   h.emit('developer/message', { message: { source: { kind: 'acceptance-fixture' }, content: [{ type: 'text', text: 'DETAIL_B' }] } });
   h.emit('turn/end', { turn: 2 });
   // Stage 1 replaces the mixed run with a card for B, citing the full ancestry.
-  h.context.apply(h.session, h.context.plan(h.session, a, h.events), h.events);
+  h.context.apply(h.session, h.context.plan(h.session, a, h.events), h.events, { turn: 3, step: 1 });
   assert.doesNotMatch(JSON.stringify(h.events), /SECRET_A/);
   const citation = h.events.find(event => event.type === 'developer/message' && event.data?.message?.content?.length);
   assert.ok(citation.sourceEventSeqs.length >= 2, 'replacement cites the whole provenance root set');
@@ -132,6 +155,6 @@ test('two-stage mixed archive after a crash recovers through the previous replac
   const restored = new TaskContext(durable);
   assert.equal(restored.task(a).state, 'active');
   assert.doesNotMatch(JSON.stringify(h.events), /DETAIL_B/);
-  restored.apply(h.session, restored.plan(h.session, b, h.events), h.events);
+  restored.apply(h.session, restored.plan(h.session, b, h.events), h.events, { turn: 4, step: 1 });
   assert.doesNotMatch(JSON.stringify(h.events), /DETAIL_B|SECRET_B|SECRET_A/);
 });

@@ -1,5 +1,9 @@
 # Changelog
 
+## 未发布
+
+- 修复任务归档在 Coordinator 空闲时写入 `developer/message`，导致 DSH 重载会话时报 `developer/message does not match an open turn and step` 并拒绝恢复的问题。归档现在只保存任务状态与回执；上下文替换推迟到 Coordinator 下一次真实模型请求的打开 step 内提交。
+
 ## 0.6.0 - 2026-12-17
 
 首个公开版本。

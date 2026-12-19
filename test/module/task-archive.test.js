@@ -14,12 +14,18 @@ function fixture() {
  const runtime={root:()=>root,async serial(_id,fn){return fn();},async save(){saves++;},ctx:{agents:{get:()=>agent},get:()=>({async flush(){flushes++;}}),sessionQuery:{async readSurface(){return {events:structuredClone(nodes),capturedThroughSeq:seq-1};}}}};
  return {root,runtime,nodes,context,agent,counts:()=>({saves,flushes})};
 }
-test('human preview is read only; exact confirmation removes all task context under maintenance and flushes',async()=>{
+test('human preview is read only; exact confirmation archives without touching the session surface',async()=>{
  const h=fixture(),id=h.context.active()[0].id;
  const preview=await taskArchivePreview(h.runtime,'root',id);
  assert.match(JSON.stringify(h.nodes),/DELETE_ME/);
  const result=await archiveTask(h.runtime,'root',{taskId:id,expectedHash:preview.fingerprint},h.agent);
- assert.equal(result.archived,true);assert.doesNotMatch(JSON.stringify(h.nodes),/DELETE_ME/);assert.deepEqual(h.counts(),{saves:2,flushes:1});
+ assert.equal(result.archived,true);
+ // developer/message is a Host step event; the idle archive only records the
+ // intent and the next request commits the replacement with an open turn/step.
+ assert.match(JSON.stringify(h.nodes),/DELETE_ME/);
+ assert.equal(h.context.task(id).state,'archived');
+ assert.equal(h.context.task(id).summary.title,'DELETE_ME');
+ assert.deepEqual(h.counts(),{saves:1,flushes:0});
 });
 test('busy, stale, wrong actor and in-flight work refuse archival without modifying context',async()=>{
  const h=fixture(),id=h.context.active()[0].id,preview=await taskArchivePreview(h.runtime,'root',id);
@@ -36,7 +42,7 @@ test('human confirmation also reconciles teams that no active task still needs',
  const preview=await taskArchivePreview(h.runtime,'root',id);
  const result=await archiveTask(h.runtime,'root',{taskId:id,expectedHash:preview.fingerprint},h.agent);
  assert.deepEqual(result.retiredInstances,['instance-old']);
- assert.deepEqual(h.counts(),{saves:3,flushes:1});
+ assert.deepEqual(h.counts(),{saves:2,flushes:0});
 });
 
 test('human confirm accepts pending root-owned outputs and archives in one command', async () => {
@@ -62,7 +68,8 @@ test('human confirm accepts pending root-owned outputs and archives in one comma
   assert.deepEqual(result.acceptedCallIds, [call.id]);
   assert.equal(call.acceptance, 'accepted');
   assert.equal(result.archived, true);
-  assert.doesNotMatch(JSON.stringify(h.nodes), /DELETE_ME/);
+  assert.match(JSON.stringify(h.nodes), /DELETE_ME/);
+  assert.equal(h.context.task(id).state, 'archived');
   const again = await confirmTask(h.runtime, 'root', { taskId: id, expectedHash: preview.fingerprint }, h.agent);
   assert.equal(again.archived, true);
   assert.deepEqual(again.acceptedCallIds, []);
@@ -93,26 +100,19 @@ async function confirmationFixture() {
   return { ...h, id, call, preview, confirm };
 }
 
-test('partial replacement recovers only missing runs after restart', async () => {
+test('archived task context is replaced only with the open turn/step of the next request', async () => {
   const h = fixture(), id = h.context.active()[0].id;
-  h.nodes.push({ seq: 10, type: 'system/message' }, { seq: 11, type: 'assistant/message', data: { message: { content: [] } } });
-  h.context.state.turns[0].seqs.push(11);
   const preview = await taskArchivePreview(h.runtime, 'root', id);
-  const confirm = () => confirmTask(h.runtime, 'root', { taskId: id, expectedHash: preview.fingerprint }, h.agent);
-  const append = h.agent.session.append;
-  let writes = 0, durable;
-  h.runtime.save = async root => { durable = structuredClone(root.record); };
-  h.agent.session.append = function (...args) {
-    if (++writes === 2) throw new Error('interrupted append');
-    return append.apply(this, args);
-  };
-  await assert.rejects(confirm(), /interrupted append/);
-  h.root.record = structuredClone(durable);
-  h.root.context = new TaskContext(h.root.record);
-  await confirm();
-  assert.equal(writes, 3);
-  assert.equal(h.nodes.filter(n => n.type === 'developer/message').length, 2);
-  assert.equal(h.nodes.filter(n => n.type === 'system/message').length, 1);
+  await confirmTask(h.runtime, 'root', { taskId: id, expectedHash: preview.fingerprint }, h.agent);
+  assert.equal(h.nodes.some(node => node.type === 'developer/message'), false);
+  const plan = h.context.planArchived(h.agent.session, id, h.nodes);
+  assert.equal(plan.runs.length, 1);
+  h.context.replaceRuns(h.agent.session, plan, ['replacement-1'], h.nodes, { turn: 2, step: 1 });
+  const replacement = h.nodes.find(node => node.type === 'developer/message');
+  assert.equal(replacement.data.turn, 2);
+  assert.equal(replacement.data.step, 1);
+  assert.equal(replacement.data.message.source.kind, 'slot-agents-task-context');
+  assert.doesNotMatch(JSON.stringify(h.nodes), /DELETE_ME/);
 });
 
 test('the token binds call identity and result content without exposing the result', async () => {
@@ -130,50 +130,16 @@ test('the token binds call identity and result content without exposing the resu
   assert.deepEqual(h.counts(), { saves: 0, flushes: 0 });
 });
 
-test('intent failure changes no Host context or acceptance; retry persists intent before append', async () => {
+test('archive save failure changes no task state, acceptance, or host context; retry succeeds', async () => {
   const h = await confirmationFixture();
   const save = h.runtime.save;
-  h.runtime.save = async () => { throw new Error('intent failed'); };
-  await assert.rejects(h.confirm(), /intent failed/);
+  h.runtime.save = async () => { throw new Error('commit failed'); };
+  await assert.rejects(h.confirm(), /commit failed/);
   assert.equal(h.call.acceptance, 'pending');
+  assert.equal(h.context.task(h.id).state, 'active');
   assert.match(JSON.stringify(h.nodes), /DELETE_ME/);
   assert.equal(h.context.state.archiveOperations.length, 0);
   h.runtime.save = save;
   await h.confirm();
-  assert.deepEqual(h.counts(), { saves: 2, flushes: 1 });
+  assert.deepEqual(h.counts(), { saves: 1, flushes: 0 });
 });
-
-for (const failure of ['flush', 'commit']) for (const restart of [false, true]) {
-  test(`${failure} failure retries without duplicate replacements or false success (restart=${restart})`, async () => {
-    const h = await confirmationFixture();
-    let durable, flushes = 0, saves = 0;
-    h.runtime.save = async root => {
-      if (++saves === 2 && failure === 'commit') throw new Error('commit failed');
-      durable = structuredClone(root.record);
-    };
-    h.runtime.ctx.get = () => ({ async flush() {
-      assert.equal(durable.taskContext.archiveOperations[0].phase, 'prepared');
-      if (++flushes === 1 && failure === 'flush') throw new Error('flush failed');
-    } });
-    await assert.rejects(h.confirm(), new RegExp(`${failure} failed`));
-    assert.equal(h.context.task(h.id).state, 'active');
-    assert.equal(h.call.acceptance, 'pending');
-    assert.equal(h.call.acceptedAt, undefined);
-    assert.doesNotMatch(JSON.stringify(h.nodes), /DELETE_ME/);
-    const seq = h.agent.session.seq;
-    if (restart) {
-      h.root.record = structuredClone(durable);
-      h.root.context = new TaskContext(h.root.record);
-    }
-    const preview = await taskArchivePreview(h.runtime, 'root', h.id);
-    assert.equal(preview.recovering, true);
-    assert.equal(preview.fingerprint, h.preview.fingerprint);
-    assert.deepEqual((await h.confirm()).acceptedCallIds, ['call-1']);
-    assert.equal(h.agent.session.seq, seq);
-    assert.equal(flushes, 2);
-    assert.equal(durable.taskContext.tasks[0].summary.title, 'DELETE_ME');
-    assert.equal(durable.taskContext.archiveOperations[0].phase, 'committed');
-    assert.equal(durable.moduleCalls[0].acceptance, 'accepted');
-    await assert.rejects(confirmTask(h.runtime, 'root', { taskId: h.id, expectedHash: '0'.repeat(64) }, h.agent), { status: 409 });
-  });
-}

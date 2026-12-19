@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { clone, sha256 } from '../store/canonical.js';
 import { CALL_TERMINAL, DELIVERY_PENDING } from '../core/taxonomy.js';
 
@@ -67,60 +66,46 @@ function stale() {
 function snapshot(root, task, nodes) {
   const plan = root.context.plan(root.agent.session, task.id, nodes);
   const outputs = pendingOutputs(root, task);
-  const pending = root.context.state.archiveOperations?.find(op => op.taskId === task.id && op.phase === 'prepared');
-  // Keep the original token across our own partial surface writes only. A new
-  // output or changed context requires a fresh, explicit human confirmation.
-  const resume = pending && sha256(pending.outputs) === sha256(outputs) && root.context.matchesArchive(pending, plan, nodes);
-  const fingerprint = resume ? pending.fingerprint : sha256({ surface: plan.fingerprint, outputs });
-  return { plan, outputs, pending, resume, fingerprint };
+  const fingerprint = sha256({ surface: plan.fingerprint, outputs });
+  return { plan, outputs, fingerprint };
 }
 export async function taskArchivePreview(runtime, rootId, taskId) {
   const root = runtime.root(rootId); assertIdle(root);
   const task = root.context.task(taskId); blockers(root, root.context, task);
   if (task.state === 'archived') throw new Error('Task is already archived');
   const nodes = await stableSurface(runtime.ctx, root);
-  const { plan, outputs, pending, resume, fingerprint } = snapshot(root, task, nodes);
-  return { taskId, fingerprint, pendingOutputs: outputs, removedCount: (resume ? pending.plan : plan).seqs.length,
-    recovering: Boolean(pending), alreadyArchived: false,
+  const { plan, outputs, fingerprint } = snapshot(root, task, nodes);
+  // Context removal is staged for the next open Coordinator step. A preview
+  // never writes to the session, and a later request commits the replacement
+  // inside a real turn/step (developer/message is not a turn-independent event).
+  return { taskId, fingerprint, pendingOutputs: outputs, removedCount: plan.seqs.length,
+    recovering: false, alreadyArchived: false,
     removes: 'All attributed Coordinator task context, including user request, clarifications, results and final replies. A structured summary stays in the task record for Clerk recall; the Coordinator context keeps none of it.', historyPreserved: true };
 }
 
-async function prepareArchive(runtime, root, task, view, nodes, acceptOutputs) {
-  const { plan, outputs, pending, resume, fingerprint } = view;
-  if (resume) {
-    if (pending.acceptOutputs !== acceptOutputs) stale();
-    return pending;
-  }
-  const summary = buildTaskSummary(root, task, plan, nodes);
-  if (pending) summary.title = pending.summary.title;
-  const intent = { taskId: task.id, phase: 'prepared', startedAt: Date.now(), fingerprint, acceptOutputs,
-    outputs, plan: clone(plan), messageIds: plan.runs.map(() => randomUUID()), summary };
+// Publish acceptance and the completed receipt together. The session surface is
+// left untouched until the next Coordinator request opens a real step.
+async function commitArchive(runtime, root, task, intent, calls) {
   const state = root.context.state;
   const prior = state.archiveOperations ?? [];
-  state.archiveOperations = [...prior.filter(op => op !== pending), intent];
-  try { await runtime.save(root); }
-  catch (error) { state.archiveOperations = prior; throw error; }
-  return intent;
-}
-
-// Flush has succeeded. Publish acceptance and completed receipt together; if
-// saving fails leave the intent retryable, not an in-memory archived shortcut.
-async function commitArchive(runtime, root, task, intent, calls) {
-  const operations = root.context.state.archiveOperations;
-  const index = operations.indexOf(intent);
   const before = calls.map(call => ({ ...call }));
+  const beforeTask = { state: task.state, archivedAt: task.archivedAt, summary: task.summary, contextClearedAt: task.contextClearedAt };
   const receipt = { taskId: task.id, phase: 'committed', fingerprint: intent.fingerprint,
     acceptOutputs: intent.acceptOutputs, startedAt: intent.startedAt, completedAt: Date.now() };
   try {
     for (const call of calls) root.registry.accept(call.id, root.id, 'accept', '任务确认时接受输出');
     task.summary = intent.summary;
     task.state = 'archived'; task.archivedAt = receipt.completedAt;
-    operations[index] = receipt;
+    delete task.contextClearedAt;
+    state.archiveOperations = [...prior.filter(op => op.taskId !== task.id), receipt];
     // Cold packs and their hot references commit together with the receipt.
     await runtime.save(root, { cool: true });
   } catch (error) {
-    operations[index] = intent;
-    task.state = 'active'; delete task.archivedAt; delete task.summary;
+    state.archiveOperations = prior;
+    Object.assign(task, beforeTask);
+    if (beforeTask.archivedAt === undefined) delete task.archivedAt;
+    if (beforeTask.summary === undefined) delete task.summary;
+    if (beforeTask.contextClearedAt === undefined) delete task.contextClearedAt;
     calls.forEach((call, i) => {
       delete call.acceptanceReason; delete call.acceptedAt;
       Object.assign(call, before[i]);
@@ -147,20 +132,14 @@ async function runArchive(runtime, rootId, { taskId, expectedHash, acceptOutputs
     signal?.throwIfAborted?.();
     const view = snapshot(root, task, nodes);
     if (view.fingerprint !== expectedHash) stale();
-    const sessions = runtime.ctx.get?.('sessions');
-    if (typeof sessions?.flush !== 'function') throw new Error('Session flush is unavailable; refusing to claim persisted context archival');
     const acceptedCallIds = acceptOutputs ? view.outputs.map(output => output.callId) : [];
     if (acceptedCallIds.length && (typeof root.registry?.accept !== 'function' || typeof root.registry.callRecord !== 'function')) throw new Error('Native module registry is unavailable');
     const calls = acceptedCallIds.map(id => root.registry.callRecord(id, root.id));
-    const intent = await prepareArchive(runtime, root, task, view, nodes, acceptOutputs);
-    signal?.throwIfAborted?.();
-    if (root.context.plan(actor.session, taskId, nodes).fingerprint !== view.plan.fingerprint ||
-        sha256(pendingOutputs(root, task)) !== sha256(intent.outputs)) stale();
-    root.context.replaceRuns(actor.session, intent.plan, intent.messageIds, nodes);
-    await sessions.flush(actor.session);
-    if (sha256(pendingOutputs(root, task)) !== sha256(intent.outputs)) stale();
+    const summary = buildTaskSummary(root, task, view.plan, nodes);
+    const intent = { taskId, startedAt: Date.now(), fingerprint: view.fingerprint, acceptOutputs, summary };
+    if (sha256(pendingOutputs(root, task)) !== sha256(view.outputs)) stale();
     await commitArchive(runtime, root, task, intent, calls);
-    const result = { taskId, archived: true, removed: intent.plan.seqs.length };
+    const result = { taskId, archived: true, removed: view.plan.seqs.length };
     // A team that only served this task is retired once no active task refers
     // to it. The normal dispose path keeps the audit and disposes role sessions.
     const retirement = typeof runtime.retireCompletedTaskGroups === 'function'

@@ -167,6 +167,24 @@ export class TaskContext {
     // Refuse it instead of deleting another task or leaving a misleading summary.
     for (const node of nodes) if (node.surfaceOp?.op === 'replace' && sourceOf(node)?.kind !== SOURCE && node.type !== 'system/message' && node.sourceEventSeqs?.some(seq => recoverable.has(seq))) throw new Error('Task surface was externally compacted; exact context ownership needs rebuilding');
     const candidates = nodes.filter(node => recoverable.has(node.seq) && MESSAGE_TYPES.has(node.type));
+    return this.planRuns(session, taskId, nodes, candidates, affected, original);
+  }
+  /** Plan removal of the remaining context of an archived task. The commit
+   * happens inside the next open Host step, because developer/message is a
+   * step event. Direct turn ownership, not replacement ancestry: replacement
+   * cards created for other active tasks must stay on the surface until those
+   * tasks are archived themselves. */
+  planArchived(session, taskId, nodes) {
+    const task = this.task(taskId);
+    if (task.state !== 'archived') throw new Error('Only archived task context can be cleared');
+    if (!Array.isArray(nodes)) throw new Error('Stable sessionQuery surface is required');
+    const affected = this.state.turns.filter(turn => turn.taskIds.includes(taskId));
+    if (affected.some(turn => !turn.ended)) throw new Error('Archived task still has an open turn');
+    const owned = new Set(affected.flatMap(turn => turn.seqs));
+    const candidates = nodes.filter(node => owned.has(node.seq) && MESSAGE_TYPES.has(node.type));
+    return this.planRuns(session, taskId, nodes, candidates, affected, owned);
+  }
+  planRuns(session, taskId, nodes, candidates, affected, provenance) {
     const selected = new Set(candidates.map(node => node.seq));
     const callIds = new Map(), resultIds = new Map();
     for (const node of nodes) {
@@ -185,8 +203,13 @@ export class TaskContext {
     // DSH requires every shadowed node in sourceEventSeqs and allows citing
     // additional earlier events. Persist the complete provenance root set on
     // each run so a later crash or two-stage mixed archive can still recover.
-    const provenance = [...original].sort((a, b) => a - b);
-    for (const run of runs) run.sources = [...new Set([...run.seqs, ...provenance])].sort((a, b) => a - b);
+    const roots = [...provenance].sort((a, b) => a - b);
+    for (const run of runs) {
+      // The Host validates the complete shadowed surface range, including
+      // interleaved nodes that are not themselves task-owned.
+      const shadowed = nodes.slice(run.startIndex, run.endIndex + 1).map(node => node.seq);
+      run.sources = [...new Set([...run.seqs, ...roots, ...shadowed])].sort((a, b) => a - b);
+    }
     const otherIds = unique(affected.flatMap(turn => turn.taskIds).filter(id => id !== taskId && this.task(id).state === 'active'));
     // Rebuild only OTHER active routing cards for mixed turns, never archived
     // task text, original user prompt, result, or an archived-task summary.
@@ -194,11 +217,11 @@ export class TaskContext {
     const plan = { taskId, runs, seqs: candidates.map(node => node.seq), otherIds, remaining, generation: session.surface?.contentGeneration ?? session.seq ?? 0 };
     return { ...plan, fingerprint: sha256(plan) };
   }
-  apply(session, plan, nodes) {
+  apply(session, plan, nodes, position) {
     const fresh = this.plan(session, plan.taskId, nodes);
     if (fresh.fingerprint !== plan.fingerprint) throw new Error('Task context changed; preview again');
     if (fresh.alreadyArchived) return { taskId: plan.taskId, archived: true, removed: 0 };
-    this.replaceRuns(session, fresh, fresh.runs.map(() => randomUUID()), nodes);
+    this.replaceRuns(session, fresh, fresh.runs.map(() => randomUUID()), nodes, position);
     const task = this.task(plan.taskId); task.state = 'archived'; task.archivedAt = this.now();
     return { taskId: task.id, archived: true, removed: fresh.seqs.length };
   }
@@ -221,14 +244,23 @@ export class TaskContext {
     return sha256(expected) === sha256(fresh.seqs);
   }
   // A saved message id identifies a replacement even if append succeeded but
-  // flush or the final metadata save failed. Rebuild mixed-turn attribution too.
-  replaceRuns(session, plan, messageIds, nodes) {
+  // the final metadata save failed. The caller must supply the open Host
+  // turn/step: developer/message outside a step corrupts the persisted log.
+  replaceRuns(session, plan, messageIds, nodes, position) {
+    if (!Number.isSafeInteger(position?.turn) || position.turn < 1 ||
+        !Number.isSafeInteger(position?.step) || position.step < 1) {
+      throw new Error('An open Host turn and step are required to replace task context');
+    }
+    if (!Array.isArray(messageIds) || messageIds.length !== plan.runs.length) {
+      throw new TypeError('replacement message ids must match the planned runs');
+    }
     const existing = new Map(nodes.filter(node => sourceOf(node)?.kind === SOURCE).map(node => [messageOf(node).id, node]));
     for (const [index, run] of plan.runs.entries()) {
       const id = messageIds[index];
+      if (typeof id !== 'string' || !id) throw new TypeError('replacement message id is required');
       const content = index === 0 && plan.remaining.length ? [{ type: 'text', text: `Active routing tasks:\n${JSON.stringify(plan.remaining)}` }] : [];
       const event = existing.get(id) ?? session.append('developer/message', {
-        turn: Math.max(1, ...this.state.turns.map(turn => Number.isSafeInteger(turn.id) ? turn.id : 1)), step: 1,
+        turn: position.turn, step: position.step,
         message: { id, role: 'developer', source: { kind: SOURCE }, content } },
       { surfaceOp: { op: 'replace', startSeq: run.seqs[0], endSeq: run.seqs.at(-1) }, sourceEventSeqs: run.sources });
       const turnId = `replacement-${event.seq}`;
