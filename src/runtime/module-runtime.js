@@ -44,7 +44,7 @@ import { ModuleAuthoring } from '../module/authoring.js';
 import { resolveHandle } from './module-peers.js';
 import { submissionToolsFor, terminalToolFor } from './handoff-policy.js';
 
-export const MODULE_RUNTIME_VERSION = '0.6.0';
+export const MODULE_RUNTIME_VERSION = '0.6.1';
 const uid = prefix => `${prefix}-${randomUUID()}`;
 const token = task => ({ revision: task.revision, hash: task.hash });
 // A turn that keeps retrying the same failing tool makes no progress. Five

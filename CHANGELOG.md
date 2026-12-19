@@ -1,6 +1,9 @@
 # Changelog
 
-## 未发布
+## 0.6.1 - 2026-12-19
+
+- 收紧示例资料库的打包白名单，拒绝额外资产和符号链接。
+- 补充首次协作示例、权限及费用说明、发布验收与回退流程。
 
 - 修复任务归档在 Coordinator 空闲时写入 `developer/message`，导致 DSH 重载会话时报 `developer/message does not match an open turn and step` 并拒绝恢复的问题。归档现在只保存任务状态与回执；上下文替换推迟到 Coordinator 下一次真实模型请求的打开 step 内提交。
 

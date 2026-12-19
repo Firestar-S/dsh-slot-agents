@@ -24,3 +24,20 @@ jobs:
       - run: npm run build
       - run: git diff --exit-code -- dist/client.js
       - run: npm test
+      - name: Install packed bundle outside the checkout
+        run: |
+          qa=$(mktemp -d)
+          npm pack --pack-destination "$qa"
+          cd "$qa"
+          npm install --ignore-scripts --no-audit --no-fund ./dsh-slot-agents-*.tgz
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          import 'dsh-slot-agents';
+          import { MODULE_RUNTIME_VERSION } from 'dsh-slot-agents/core';
+          const read = path => readFileSync(`node_modules/dsh-slot-agents/${path}`, 'utf8');
+          const pkg = JSON.parse(read('package.json'));
+          assert.equal(MODULE_RUNTIME_VERSION, pkg.version);
+          for (const file of [pkg.dsh.bundle.patch, pkg.exports['./client'], pkg.exports['./icon']]) assert.ok(read(file).length);
+          for (const lang of ['en', 'zh']) assert.ok(JSON.parse(read(`locale/${lang}.json`)).meta.title);
+          JS

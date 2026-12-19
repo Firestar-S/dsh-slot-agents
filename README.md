@@ -1,15 +1,72 @@
 # Slot Agents
 
+[![npm](https://img.shields.io/npm/v/dsh-slot-agents)](https://www.npmjs.com/package/dsh-slot-agents) [![DSH](https://img.shields.io/badge/DSH-0.3.0--rc.2-3157CB)](#兼容性与已知边界) [![License: MIT](https://img.shields.io/badge/license-MIT-287856)](LICENSE)
+
+中文 · [English](README.en.md) · [Firestar-S](https://github.com/Firestar-S) · [问题反馈](https://github.com/Firestar-S/dsh-slot-agents/issues)
+
+**把反复使用的分工保存成团队，下次换个任务就能复用。** Slot Agents 是 DeepSeek Harness（DSH）的第三方开源插件，独立开发，未经 DeepSeek 官方认证或背书。
+
+例如，每次发版都需要有人核对安装步骤、有人检查版本号、有人复核证据。你只需向 Coordinator 描述目标，就能在工作台跟踪各个角色的独立会话、审阅意见和待确认事项。简单的一次性问题通常不需要组建团队。
+
+[快速安装](#快速安装) · [第一次协作](#第一次协作) · [数据与权限](#数据与权限) · [作者前言](#写在前面) · [更新日志](CHANGELOG.md) · [MIT](LICENSE)
+
+## 快速安装
+
+目标环境为 **DSH `0.3.0-rc.2` Web**，Node.js 至少 `24.22.3`，同时须满足 DSH 自身要求。以下命令以 `demo` 为例，请换成你实际使用的 profile，任选一种安装方式。
+
+```sh
+# 从 npm 安装
+dsh plugin --profile demo add dsh-slot-agents@0.6.1
+
+# 拿到本地安装包后，在下载目录执行
+dsh plugin --profile demo add ./dsh-slot-agents-0.6.1.tgz
+
+# 开发试用：替换为本机源码目录的绝对路径
+dsh plugin --profile demo add /absolute/path/to/dsh-slot-agents
+```
+
+启动或重启同一 profile 的 DSH，在 **Plugins** 页面确认插件已启用。安装本地压缩包时仍可能需要联网下载依赖。
+
+## 第一次协作
+
+1. 选择一个有 README 和 `package.json`、不含敏感信息的测试项目。新建**尚未开始聊天**的会话，选择 **Slot Agents** 预设。
+2. 为这次检查选择明确的 **read-only** 权限预设。不要用 custom/auto 初始化需要复制权限的角色会话。无需先导入示例模块。
+3. 把下面的示例发给 Coordinator。它可以检索已发布模块，也可以按当前可用能力创建临时团队。
+
+> 请组织一次只读的发版检查。一位成员核对 README 中的安装命令与 package.json 中的包名、版本，另一位成员核对文档里的 Node.js 要求与 engines。请独立复核发现，按“结论、文件位置、证据、待确认项”汇总。不要联网、安装依赖或修改项目文件。
+
+4. 打开会话的 **Slot Agents** 页签，查看任务看板、实例组、内部调用和请求待办。对照原文复核结果，再决定是否接受并归档。即使调用成功，也不代表结论正确。
+
+**费用提示：** 协调、执行、审阅和重试都可能产生模型调用。总费用取决于模型、上下文和调用次数，可能高于单 Agent。建议从小任务开始，先观察用量再扩大团队。
+
 ## 写在前面
 
-<!-- 作者的话：请在这里写想对使用者说的话。发布前替换或删除这一节。 -->
+----------作者的话·分割线开始——--------
 
+首先需要说明的是，本插件基本完全由Vibe Coding制作完成，因此，对于其中的许多实现细节，我是完全不了解的，所以需要提前在这里开辟一段，来叙述一下我作为一个设计者，对这个插件的一些最初构想。我会从比较大的框架上说明一些我最早设计这个插件的动机，和希望它实现的一些功能，至于具体怎么操作则不会提及，我相信你把这个插件丢给你的任意一个 Agent，它会有更清楚的理解和介绍。
 
-Slot Agents 是 DeepSeek Harness（DSH）的原生多代理团队插件。它把**可复用的模块定义**、**拥有独立上下文的团队实例**和**一次可审阅的调用**分开：你先描述目标，Coordinator 会查模块、创建实例并安排调用，Supervisor 负责计划和验收，独立 Reviewer 审阅计划与交付，Provisioner 单独处理席位创建。
+首先，最初的动机源于我发现上下文窗口的占用情况会极大程度地影响模型最终输出的智能效果，这方面目前的方案其实也已经有很多，从最基础的建立子代理到dsh-agent-teams，都已经能比较好地缓解这一点。但我希望在这个基础上更进一步，因为在我的实际工作环境中存在这样一种情况：很多任务流程其实具有某种特定结构，并且是半重复性的，所以我希望将某些特定的Agent组织结构固定下来，方便在之后反复复用。一种更抽象的理解方式是我想将 skill 转化为 Agent 组织结构层面的内容，但是耦合度更深。我可以随意地将这个固化的 Agent 团队加入或移除我的活跃 Agent 区，这也是插件名称中 slot 的来源，即像插槽一样可以随意地进行载入和替换。
 
-适合需要把一个目标拆给多个角色、同时保留审阅和审计记录的 DSH 会话。
+而对于用户来说，随着时间的积累，要管理这么庞大的团队是非常困难且麻烦的。所以我又借鉴了一点 DeepSeek 官方提到的 super agent 的想法，设立了一个顶层专门用来调度的 Agent，名为 coordinator。用户将通过这一窗口发布自己的任务，并进行绝大多数的项目组与调度，降低使用复杂度。
+
+目前项目还处于早期开发阶段，所以必然存在许多 bug。下一阶段准备开发的方向有两个：一是希望能让插件在工作过程中基于本次工作的反馈，对自己所使用的项目组进行某种自进化和迭代，以此来实现某种长期记忆的固化保存。二是可能会尝试增加 super agent 概念中提到的 trigger 概念，扩展整体的触发源。
+
+然后是一些可能的QA
+
+Q：为什么不采用子代理的形式，而是建立大量的新 Session 来组建 Agent 团队？
+在开发的早期阶段，其实是有尝试过使用子代理这条技术路径的，然而在实际使用过程中遇到了一些兼容性的问题。同时，如果出现了多层次的组织架构，当前的子代理系统并不能很好地展示这种层级关系，所以干脆就一口气把它们转化为独立的个体了。如果用户希望查看自己当前 Agent 团队的状况，可以通过上边栏的 slot agent 管理页当中选择运行工作台，双击想要跳转的对应 Agent 即可前往对应对话。
+
+Q：为什么不从一开始就把trigger功能加进来？
+因为我的工作环境中实际上并不存在这样的需求，为了减少工作量，就把它作为之后的规划了。视实际需求情况而定，可能会考虑把它提前或延后。
+
+Q：多Agent协同后是否会带来缓存命中率下降的问题，导致费用增加？
+我的想法是，有一些上下文内容不是缓存是否命中的问题，而是它根本就不应该存在于上下文空间中。多Agent协同可以很好地将它们区分开来，直接将这一部分不必要的内容从推理中剪除。
+
+----------作者的话·分割线结束——--------
 
 ## 主要能力
+
+模块定义描述团队如何分工，实例保存一支团队的独立上下文，调用则对应一次可审阅的请求。Coordinator 安排调用，Supervisor 负责计划和验收，Reviewer 独立审阅计划与交付，Provisioner 处理席位创建。
 
 - 六种角色：Coordinator、Supervisor、Reviewer、Provisioner、Agent、Clerk。角色之间有独立的会话上下文和工具权限。
 - 以 module 为团队定义，一个定义可以创建多个隔离实例；每个实例的调用默认按 FIFO 排队，也可以把排队调用提升为新的并行项目组。
@@ -17,37 +74,6 @@ Slot Agents 是 DeepSeek Harness（DSH）的原生多代理团队插件。它把
 - typed handoff、任务与调用账本、显式暂停/恢复/中止，以及不会假装成功的失败和中断处理。
 - Web 工作台：任务看板、任务详情、实例分组、内部调用明细、请求待办、资产草稿的人类批准入口。
 - 工作区资料库：module、skill、document 使用不可变版本；任务运行记录与可复用资产分开保存。
-
-## 环境要求
-
-- **DSH**：`0.3.0-rc.2` 及以上、`0.4.0` 以下。插件的 `engines.dsh` 为 `^0.3.0-rc.2`。
-- **Node.js**：`24.22.3` 及以上。DSH 本身对 Node 有更具体的版本要求，以 DSH 的安装说明为准。
-- 工作台页签需要 DSH Web；headless 环境会注册 `/module-load`、`/module-status` 和 `/module-off` 命令。
-
-## 安装
-
-从 npm 安装到指定 profile：
-
-```sh
-dsh plugin --profile <profile> add dsh-slot-agents
-```
-
-也可以从本地源码目录安装，便于试用尚未发布的快照：
-
-```sh
-dsh plugin --profile <profile> add /absolute/path/to/dsh-slot-agents
-```
-
-安装完成后启动或重启 DSH，并在 **Plugins** 页面确认插件已启用。
-
-## 开始使用
-
-1. 新建一个**还没有开始聊天**的会话。
-2. 在预设中选择 **Slot Agents**，并选择一个明确的权限预设（如 read-only、workspace-write 或 danger-full-access）。不要用 custom/auto 来初始化需要复制权限的角色会话。
-3. 直接描述目标。Coordinator 会检索并使用已发布的模块，或按当前可用能力创建临时团队。
-4. 在会话的 **Slot Agents** 页签查看任务看板、实例组、内部调用和请求待办；任务完成后由你确认并归档。
-
-当前版本只面向 native module 运行时。旧的 workflow/employee/roster 会话不会就地迁移；如果遇到 legacy runtime 提示，请保留原记录并新建会话。
 
 ## 示例模块
 
@@ -68,14 +94,16 @@ node scripts/seed-modules.mjs --destination-library /path/to/workspace/library -
 如果插件已安装到 DSH profile，脚本位于该 profile 的包目录中，例如：
 
 ```sh
-node "$DSH_HOME/profiles/<profile>/node_modules/dsh-slot-agents/scripts/seed-modules.mjs" \
-  --destination-library /path/to/workspace/library --apply
+node "${DSH_HOME:-$HOME/.dsh}/profiles/demo/node_modules/dsh-slot-agents/scripts/seed-modules.mjs" \
+  --destination-library /path/to/workspace/library
 ```
 
 如果 `DSH_HOME` 未设置，默认位于 `~/.dsh`；以实际安装位置为准。新建 Slot Agents 会话不依赖资料库中已有示例，示例只是便于试用和验证。
 
 ## 数据与权限
 
+- **上下文隔离不等于系统隔离。** 独立会话不代表独立容器或系统账号。先审查模块和工具来源，再按任务授予最小权限。
+- **隐私与清理：** 任务记录可能包含项目内容和工具输出。请限制工作区访问，并将运行记录排除在版本控制之外。不要把卸载插件当作清理工作区数据的方式。清理前请停止相关会话、确认没有写入并备份需要保留的资料。
 - 运行记录、队列、审阅和任务收支保存在工作区的 `library/task-record/` 下，并受外部锚点保护。它们不是可复用资产，不要手工编辑、提交到 Git、复制到发布包或删除写者锁。
 - 资产草稿由模型或程序生成，但只能由人在工作台内按 exact hash 批准发布；模型没有发布工具。
 - **包内工具不是沙箱**：它们以 Host 用户权限运行，可能读写文件、访问网络，并继承当前进程的环境变量（其中可能包含 API key、token 等凭据）。只安装并授权你审查过的包，尤其是包含自定义工具实现的 skill 或 module。
@@ -104,8 +132,9 @@ npm run verify
 
 ## 兼容性与已知边界
 
-- 目标是 DSH `0.3.0-rc.2`。DSH 0.3 的稳定版或后续版本如调整 Host API，需要相应更新插件。
-- 只支持当前 native module 定义；旧 workflow/employee/roster 根不会自动转换。
+- `engines.dsh` 声明为 `^0.3.0-rc.2`，不包括 `0.4.x`。版本匹配不等于实测兼容；后续 DSH 版本如调整 Host API，可能需要更新插件。
+- 工作台需要 DSH Web。headless 环境会注册 `/module-load`、`/module-status` 和 `/module-off` 命令。这里不承诺 Desktop、Windows 或 macOS 的完整兼容性。
+- 只支持当前 native module 定义；旧 workflow/employee/roster 会话不会就地迁移。如遇 legacy runtime 提示，请保留原记录并新建会话。
 - 不做通用任务调度器的外部副作用回滚，也不把“调用成功”等同于“人类已经接受结果”。
 
 ## 许可

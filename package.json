@@ -1,16 +1,30 @@
 {
   "name": "dsh-slot-agents",
-  "version": "0.6.0",
+  "version": "0.6.1",
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
   "license": "MIT",
-  "author": "firestars",
+  "author": "Firestar-S",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Firestar-S/dsh-slot-agents.git"
+  },
+  "homepage": "https://github.com/Firestar-S/dsh-slot-agents#readme",
+  "bugs": {
+    "url": "https://github.com/Firestar-S/dsh-slot-agents/issues"
+  },
   "type": "module",
-  "description": "Native multi-agent module teams for DeepSeek Harness with isolated roles and reviewed calls",
+  "description": "Reusable multi-agent teams for DeepSeek Harness with isolated role contexts, independent reviews and persistent task history.",
   "keywords": [
     "dsh",
     "dsh-plugin",
     "deepseek-harness",
     "agents",
     "multi-agent",
+    "agent-orchestration",
+    "ai-agents",
     "orchestration"
   ],
   "exports": {
@@ -37,6 +51,7 @@
     "scripts/doctor.mjs",
     "cordis.patch.yml",
     "README.md",
+    "README.en.md",
     "CHANGELOG.md",
     "LICENSE"
   ],
