@@ -2,8 +2,9 @@ import { ROLE } from '../core/roles.js';
 import { normalizeDisplayName } from '../core/names.js';
 import { clone } from '../store/canonical.js';
 import { moduleLimits } from '../module/spec.js';
-import { CALL_TERMINAL, NATIVE_TOOL_NAMES } from '../core/taxonomy.js';
-import { isReadOnlyToolSet, READ_ONLY_NATIVE_TOOLS } from '../module/review-policy.js';
+import { CALL_TERMINAL } from '../core/taxonomy.js';
+import { defaultToolRegistry } from '../core/tool-registry.js';
+import { isReadOnlyToolSet } from '../module/review-policy.js';
 import { assignmentOperation } from './assignment-types.js';
 import { workAssignments, assignmentForTask, openWorkAssignment } from './assignments.js';
 import { businessOutputs } from './model-projection.js';
@@ -131,11 +132,14 @@ export class WorkPlanner {
     const position = seat.position;
     const candidate = { id: '__capability-preview', role: ROLE.Agent, instanceId: instance.id, position, ...(instance.module.positions[position] ? {} : { capability: this.ports.memberSpec(root, seat) }) };
     await this.ports.prepareCapability(root, candidate);
-    const declaredTools = [...(this.ports.memberSpec(root, seat)?.tools.allow ?? []).filter(name => NATIVE_TOOL_NAMES.includes(name) && !(this.ports.memberSpec(root, seat)?.tools.deny ?? []).includes(name)), ...(seat.packageTools ?? []).map(tool => tool.name)];
-    // A read-only call narrows every Agent assignment to the three read-only
-    // primitives; this is signed into the reviewed work order and enforced by
-    // the result/authorization guard, not just by prose.
-    const executionTools = call.readOnly ? declaredTools.filter(name => READ_ONLY_NATIVE_TOOLS.includes(name) || !NATIVE_TOOL_NAMES.includes(name)) : declaredTools;
+    const registry = root.toolRegistry ?? defaultToolRegistry;
+    const policy = this.ports.memberSpec(root, seat)?.tools;
+    const executionTools = (policy?.allow ?? []).filter(name => registry.has(name) && !policy.deny?.includes(name)
+      && (!call.readOnly || registry.isReadOnly(name)));
+    // Package scripts cannot attest to their own side effects. Never sign them
+    // into a read-only work order or grant a read-only policy approval for one.
+    const scripts = call.readOnly ? [] : (seat.packageTools ?? []).map(tool => tool.name);
+    executionTools.push(...scripts);
     // A seat with no file tools must not be planned to read files: catch the
     // most common unexecutable plan here, before a Reviewer or the worker has
     // to discover it as a blocked work round.
@@ -150,7 +154,7 @@ export class WorkPlanner {
     }, { constraints: input.constraints ?? call.constraints, acceptance: input.acceptance ?? call.acceptanceCriteria });
     this.ports.rememberAssignment(call, { id: work.id, operation: 'work', status: 'planned', at: root.registry.now(), taskId: work.id, targetAgentId: seat.id, workerId: seat.id, position, scope: args.scope ?? 'final', ...(input.replacingTaskId ? { replacingTaskId: String(input.replacingTaskId) } : {}) });
     const gate = await this.ports.reviewGate(root, member, work, { callId: call.id, instanceId: instance.id, operation: 'work', workerId: seat.id, position },
-      { bounds: { readOnlyTools: isReadOnlyToolSet(executionTools) } });
+      { bounds: { readOnlyTools: !scripts.length && isReadOnlyToolSet(executionTools, registry) } });
     return { ...gate, taskId: work.id, workerId: seat.id, delivered: { steps: input.steps.length, data: Object.keys(data) } };
   }
   async planHire(root, member, call, instance, args, seat, input) {

@@ -1,16 +1,17 @@
 # Native asset library
 
-可复用资产与任务运行记录分开存放。运行时始终使用当前会话工作区下的 `library/`，由 [library-paths.js](<../src/store/library-paths.js>) 定位；它不会自动改用旁边插件源码 checkout 的 `library/`。
+可复用资产与任务运行记录分开存放。当前会话工作区下的 `library/` 是唯一写入层；插件配置 `globalLibrary` 可附加一个绝对路径的只读共享库，工作区同名资产优先。任务记录永不跨库。仓库仅跟踪公开示例，不要把私人资产放进源码目录。
 
 ```text
 library/
   module/<safe-id>/<revision>/
   skill/<safe-id>/<revision>/
   document/<safe-id>/<revision>/
+  tool/<safe-id>/<revision>/
   task-record/<root-id>/
 ```
 
-三类资产的 API kind 为 `modules`、`skills`、`documents`，磁盘目录用单数。每个 native revision 是一个目录，包含 `definition.json`、`manifest.json` 和可选附加文件。三个资产类别只放包：项目说明和指南在 [docs](<../docs/README.md>)，不要混入 `library/document`，否则目录列举会报告非法包并让覆盖范围变成 incomplete。
+四类资产的 API kind 为 `modules`、`skills`、`documents`、`tools`，磁盘目录用单数。每个 native revision 是一个目录，包含 `definition.json`、`manifest.json` 和可选附加文件。资产类别只放包：项目说明和指南在 [docs](<../docs/README.md>)，不要混入 `library/document`，否则目录列举会报告非法包并让覆盖范围变成 incomplete。独立程序工具见[工具管理与授权](../docs/TOOLS.md)。
 
 ## 不可变包
 

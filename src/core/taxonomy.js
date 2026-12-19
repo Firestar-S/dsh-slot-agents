@@ -8,7 +8,9 @@ export const CALL_TERMINAL = new Set(CALL_TERMINAL_STATUSES);
 export const DELIVERY_PENDING_STATES = Object.freeze(['queued', 'sent', 'unconfirmed']);
 export const DELIVERY_PENDING = new Set(DELIVERY_PENDING_STATES);
 
-export const NATIVE_TOOL_NAMES = Object.freeze(['read', 'glob', 'grep', 'write', 'edit', 'bash']);
+export const DEFAULT_NATIVE_TOOL_NAMES = Object.freeze(['read', 'glob', 'grep', 'write', 'edit', 'bash']);
+// Image tools are opt-in; generation also requires a host provider.
+export const NATIVE_TOOL_NAMES = Object.freeze([...DEFAULT_NATIVE_TOOL_NAMES, 'read_image', 'image_generate']);
 export const NATIVE_TOOLS = new Set(NATIVE_TOOL_NAMES);
 
 export const ROLE_NAMES = ALL_ROLES;

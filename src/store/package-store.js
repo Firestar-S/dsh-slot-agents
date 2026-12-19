@@ -11,7 +11,7 @@ import { acquireRootWriterLock } from './writer-lock.js';
 
 export const PACKAGE_FORMAT = 'slot-agents/package';
 export const PACKAGE_VERSION = 1;
-export const PACKAGE_KINDS = Object.freeze({ modules: 'module', skills: 'skill', documents: 'document' });
+export const PACKAGE_KINDS = Object.freeze({ modules: 'module', skills: 'skill', documents: 'document', tools: 'tool' });
 
 export class PackageStoreError extends Error {
   constructor(message, { code = 'PACKAGE_INVALID', cause } = {}) {
@@ -243,6 +243,7 @@ export class PackageStore {
     // canonical validates data-only JSON independently of any asset-type parser.
     canonical(body);
     if (!object(body) || body.id !== id) fail(`Package definition identity mismatch '${packageRoot}'`);
+    if (kind === 'tools' && (body.entry === 'definition.json' || !Object.hasOwn(manifest.files, body.entry))) fail(`Missing tool entry in '${packageRoot}'`);
     return { entry: { id, revision, hash: digest, body, packageRoot, createdAt: manifest.createdAt }, files: manifest.files };
   }
 
@@ -270,6 +271,7 @@ export class PackageStore {
     if (!object(body)) throw new TypeError('package definition must be a data-only JSON object');
     const idDirectory = this.#idDirectory(kind, body.id);
     const sources = fileMap(files);
+    if (kind === 'tools' && !sources.has(body.entry)) throw new TypeError('Missing tool entry in package files');
     sources.set('definition.json', Buffer.from(`${canonical(body)}\n`));
     const hashes = Object.fromEntries([...sources].sort(([a], [b]) => a.localeCompare(b)).map(([path, bytes]) => [path, rawHash(bytes)]));
 

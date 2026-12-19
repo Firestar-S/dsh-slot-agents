@@ -2,7 +2,7 @@ import { clone } from '../store/canonical.js';
 import { isEntryRole, ROLE } from '../core/roles.js';
 import { moduleLimits, normalizeModuleSpec } from './spec.js';
 import { normalizeBindings } from './ports.js';
-import { NATIVE_TOOLS } from '../core/taxonomy.js';
+import { defaultToolRegistry } from '../core/tool-registry.js';
 
 
 const singletonRoles = new Set([ROLE.Coordinator, ROLE.Supervisor, ROLE.Reviewer, ROLE.Provisioner, ROLE.Clerk]);
@@ -12,16 +12,17 @@ const singletonRoles = new Set([ROLE.Coordinator, ROLE.Supervisor, ROLE.Reviewer
  * legacy flow, task/plan placeholder slot, roster, provision edge or roleTemplates.
  * Role relations are generated policy projections, not another definition source.
  */
-export function createExecutionPlan(input) {
+export function createExecutionPlan(input, toolRegistry = defaultToolRegistry) {
   const { compiled: _compiled, ...definition } = input;
   const module = normalizeModuleSpec(definition);
+  for (const name of Object.keys(module.tools)) if (toolRegistry.has(name)) throw new Error(`Package tool conflicts with Host tool: ${name}`);
   const roles = {}, positions = {};
   for (const [name, spec] of Object.entries(module.positions)) {
     if (singletonRoles.has(spec.role) && roles[spec.role]) throw new Error(`Multiple ${spec.role} positions require an explicit governance policy`);
     roles[spec.role] ??= name;
     const allowed = spec.tools.allow.filter(tool => !spec.tools.deny.includes(tool));
     if (spec.role !== ROLE.Agent && allowed.length) throw new Error(`${spec.role} cannot inherit native execution tools`);
-    for (const tool of allowed) if (!NATIVE_TOOLS.has(tool) && !Object.hasOwn(module.tools, tool)) throw new Error(`Unknown tool implementation ${tool} at ${name}`);
+    for (const tool of allowed) if (!toolRegistry.has(tool) && !Object.hasOwn(module.tools, tool)) throw new Error(`Unknown tool implementation ${tool} at ${name}`);
     positions[name] = { ...clone(spec), id: name, prompt: spec.context };
   }
   if (!roles[ROLE.Agent]) throw new Error('A module requires at least one Agent position');

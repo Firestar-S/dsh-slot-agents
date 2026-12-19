@@ -16,6 +16,10 @@ tmp/
 !.env.example
 .npmrc
 # Runtime task records are workspace data, not package sources.
+/library/module/
+/library/skill/
+/library/document/
+/library/tool/
 library/task-record/*
 !library/task-record/README.md
 # Quarantined assets are local audit data, not package sources.

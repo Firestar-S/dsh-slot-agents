@@ -3,6 +3,8 @@ import { clone, sha256 } from '../store/canonical.js';
 import { normalizeModuleSpec } from './spec.js';
 import { normalizeExactRef } from './ports.js';
 import { compileModule } from './compiler.js';
+import { normalizeToolSpec } from './tools.js';
+export { normalizeToolSpec };
 
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const fields = (value, allowed, label) => {
@@ -45,7 +47,7 @@ export function normalizeDocumentSpec(input) {
   return { format: value.format, version: 1, id: text(value.id, 'document.id'), title: text(value.title, 'document.title', value.id),
     description: value.description ?? '', tags: value.tags ?? [], text: value.text };
 }
-const NORMALIZERS = Object.freeze({ modules: normalizeModuleSpec, skills: normalizeSkillSpec, documents: normalizeDocumentSpec });
+const NORMALIZERS = Object.freeze({ modules: normalizeModuleSpec, skills: normalizeSkillSpec, documents: normalizeDocumentSpec, tools: normalizeToolSpec });
 
 /** One authority for native reusable assets; legacy formats require explicit conversion. */
 export class AssetLibrary {
@@ -93,6 +95,7 @@ export class AssetLibrary {
       : await this.resolve('modules', referenceOrDefinition);
     const compiled = await compileModule(entry.body, {
       resolveModule: ref => this.resolve('modules', ref),
+      resolveTool: ref => this.resolve('tools', ref),
     });
     return { ...entry, compiled, definitionHash: sha256(entry.body) };
   }

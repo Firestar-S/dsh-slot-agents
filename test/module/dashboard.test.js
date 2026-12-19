@@ -6,6 +6,7 @@ import { ModuleRuntime } from '../../src/runtime/module-runtime.js';
 import { requestStorage, storageSize } from '../../src/dashboard/storage-model.js';
 import { ModuleStore } from '../../src/runtime/module-store.js';
 import { defaultRootModule } from '../../src/plugin.js';
+import { defaultToolRegistry } from '../../src/core/tool-registry.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -238,6 +239,17 @@ test('native asset cards and pinned paginated definitions retain coverage and ha
   assert.equal((await h.invoke('asset', { query: 'id=doc&revision=2' })).status, 400);
 });
 
+test('tool catalog filters privileged tools and does not grant discovered candidates', async () => {
+  const h = fixture();
+  h.runtime.toolRegistry = defaultToolRegistry;
+  h.runtime.adapter = { discoverHostTools: () => [{ name: 'project_lookup', parameters: { secret: true } }, { name: 'submit_review' }] };
+  const res = await h.invoke('tool-catalog');
+  assert.equal(res.status, 200);
+  assert.equal(res.body.entries.find(item => item.name === 'project_lookup').registered, false);
+  assert.ok(!JSON.stringify(res.body).includes('secret'));
+  assert.ok(!res.body.entries.some(item => item.name === 'submit_review'));
+});
+
 test('route registration uses native operations, and teardown remains scoped', () => {
   const h = fixture(), paths = [], disposers = [];
   h.ctx.inject = (services, fn) => {
@@ -247,7 +259,8 @@ test('route registration uses native operations, and teardown remains scoped', (
   installModuleDashboard(h.ctx, h.runtime);
   assert.equal(paths.includes('/plugins/slot-agents/action'), true);
   assert.equal(paths.includes('/plugins/slot-agents/validation-arm'), false);
-  assert.equal(paths.length, 37);
+  assert.ok(paths.includes('/plugins/slot-agents/tool-catalog'));
+  assert.equal(paths.length, 38);
   for (const action of ['stats', 'verify', 'migrate', 'clean']) assert.ok(paths.includes(`/plugins/slot-agents/storage-${action}`));
   for (const operation of ['member-name', 'drafts', 'draft', 'publish', 'discard', 'task-preview', 'task-archive', 'task-confirm', 'asset-quarantine', 'task-pause', 'task-resume', 'task-cancel-preview', 'task-cancel', 'dossier', 'dossier-export', 'recovery-call', 'module-interface', 'pause', 'continue']) assert.equal(paths.includes(`/plugins/slot-agents/${operation}`), true);
   assert.equal(disposers.every(value => typeof value === 'function'), true);

@@ -1,0 +1,33 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { LayeredLibrary } from '../../src/module/layered-library.js';
+import { ModuleDiscovery } from '../../src/module/discovery.js';
+import { createSupervisedModuleSpec } from '../../src/module/spec.js';
+
+test('workspace shadows global discovery but exact references still resolve; no global writes', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'two-level-'));
+  const shared = new LayeredLibrary({ workspace: root });
+  const workspace = join(root, 'project');
+  const local = new LayeredLibrary({ workspace, globalLibrary: shared.store.root });
+  const doc = text => ({ format: 'slot-agents/document', version: 1, id: 'guide', text });
+  const { id, revision, hash } = await shared.put('documents', doc('shared'));
+  const ref = { id, revision, hash };
+  assert.equal((await new LayeredLibrary({ workspace }).list('documents')).entries.length, 0);
+  assert.equal((await local.latest('documents', id)).scope, 'global');
+  assert.equal((await new ModuleDiscovery(local).query({ kind: 'documents' })).cards[0].scope, 'global');
+  await assert.rejects(local.quarantine('documents', ref));
+  const entry = await local.put('documents', doc('private'));
+  assert.equal((await local.list('documents')).entries.length, 1);
+  assert.equal((await local.latest('documents', id)).body.text, 'private');
+  assert.equal((await local.resolve('documents', ref)).body.text, 'shared');
+  assert.equal((await shared.latest('documents', id)).body.text, 'shared');
+  await writeFile(join(entry.packageRoot, 'definition.json'), 'bad');
+  await assert.rejects(local.latest('documents', id));
+  assert.equal((await local.list('documents')).coverage.complete, false);
+  const m = await shared.put('modules', createSupervisedModuleSpec({ id: 'team' }));
+  const compiled = await local.compile({ id: m.id, revision: m.revision, hash: m.hash });
+  assert.equal(compiled.scope, 'global');
+});

@@ -84,7 +84,7 @@ submit_result({ status: 'blocked', divergence: { observed, expected, impact, pro
 
 `report.deviations[]` 会随最终结果保存，用于核对“调整—兑现”链。
 
-对于 `readOnly: true` 的 call，运行时已经把每份 Agent work order 的 `executionTools` 收窄为 `read`/`glob`/`grep`，并写入 reviewed plan；Reviewer 不应再以“模块定义里的 worker 仍声明 write/edit/bash”为由拒绝，模块定义的宽工具集不是本次调用的实际授权。反过来，如果 reviewed plan 的 `executionTools` 仍含写工具，Reviewer 仍应按 constraint-violation 阻断。
+对于 `readOnly: true` 的 call，运行时已经把每份 Agent work order 的 `executionTools` 收窄为注册中心允许的只读宿主工具（内置 `read`/`glob`/`grep`/`read_image`），排除所有包脚本，并写入 reviewed plan；Reviewer 不应再以“模块定义里的 worker 仍声明 write/edit/bash”为由拒绝，模块定义的宽工具集不是本次调用的实际授权。反过来，如果 reviewed plan 的 `executionTools` 仍含写工具，Reviewer 仍应按 constraint-violation 阻断。
 
 post 阶段的有效交付来源包括 `outputs`、`evidence`、`artifacts`、`definition.context.childCallResults`、`definition.context.workResults` 和 `reportPath` 指向的 artifact。`workTaskIds` 引用的已 accepted work 结果就是完整正文的一部分；报告用摘要 + 引用交付时，Reviewer 不得要求把同一正文重复内联。只有声明/索引在任何来源都找不到，或已结算结果未以任何形式交付，才按 `missing-acceptance` / `contract-mismatch` 拒绝。
 

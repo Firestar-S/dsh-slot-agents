@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { ROLE, ALL_ROLES } from '../core/roles.js';
-import { agentToolNames } from './agent-tools.js';
+import { defaultToolRegistry, isConfigurableHostToolName } from '../core/tool-registry.js';
+import { agentToolNames, agentToolDefinitions } from './agent-tools.js';
 
 const ROLES = new Set(ALL_ROLES);
 const FORBIDDEN = new Set(['subagent', 'subagent_fork', 'send_message', 'interrupt_agent']);
@@ -55,8 +56,9 @@ function definitions(options) {
  * remove registrations installed on the agent's own scope by other plugins.
  */
 export class HostAdapter {
-  constructor(ctx, { createUserMessage: messageFactory = createUserMessage, onError, lifecycleOwnedByRuntime = false } = {}) {
+  constructor(ctx, { createUserMessage: messageFactory = createUserMessage, onError, lifecycleOwnedByRuntime = false, toolRegistry = defaultToolRegistry } = {}) {
     this.ctx = ctx;
+    this.toolRegistry = toolRegistry;
     this.messageFactory = messageFactory;
     this.onError = onError;
     this.rows = new Map();
@@ -66,6 +68,16 @@ export class HostAdapter {
     // releases this adapter after its own work drains; Cordis runs sibling
     // effects concurrently, so a second owner could dispose role rows too early.
     this.ownerDisposer = lifecycleOwnedByRuntime ? undefined : ctx.effect(() => () => this.dispose());
+  }
+
+  // The unscoped native root is only a discovery hint. Restriction and actual
+  // availability are checked afresh on each Agent, never inferred from this list.
+  discoverHostTools() {
+    if (this.closed) throw new Error('HostAdapter is disposed');
+    return agentToolDefinitions(undefined, this.ctx.tools)
+      .filter(({ name }) => this.toolRegistry.has(name) || isConfigurableHostToolName(name))
+      .map(({ name, description }) => ({ name, description: typeof description === 'string' ? description.slice(0, 1000) : '' }))
+      .sort((a, b) => a.name.localeCompare(b.name));
   }
 
   _row(options) {
@@ -82,6 +94,9 @@ export class HostAdapter {
       throw new Error('nativeTools must be an explicit list without generic delegation tools');
     }
     if (options.role !== ROLE.Agent && native.some(name => name !== 'ask_user_question')) throw new Error('only the Agent role may inherit native tools; Coordinator may use ask_user_question');
+    if (options.role === ROLE.Agent) {
+      for (const name of native) if (!this.toolRegistry.has(name)) throw new Error(`unknown global tool or missing grant: ${name}`);
+    }
     if (options.canExecute !== undefined && typeof options.canExecute !== 'function') {
       throw new TypeError('canExecute must be a synchronous host authorization callback');
     }
@@ -93,7 +108,7 @@ export class HostAdapter {
     const row = {
       id: options.id, role: options.role, templateId: options.templateId,
       agent: undefined, handle: undefined, assignment: options.assignment,
-      options, tools, nativeNames, expected: new Set([...native, ...tools.map((tool) => tool.name)]),
+      options, tools, nativeNames, pinned: new Map(), expected: new Set([...native, ...tools.map((tool) => tool.name)]),
       effects: [], ready: false, disposed: false, error: undefined,
       dispose: () => this._disposeRow(row),
     };
@@ -122,7 +137,7 @@ export class HostAdapter {
   }
 
   _denial(row, exec) {
-    if (row.disposed || !row.ready || row.error || row.switchingTools) {
+    if (this.closed || row.disposed || !row.ready || row.error || row.switchingTools) {
       const reason = row.error?.message ? `: ${String(row.error.message).slice(0, 300)}` : '';
       return `Role agent is not ready or has been quarantined${reason}`;
     }
@@ -134,6 +149,27 @@ export class HostAdapter {
     if (row.submissionOnly && row.nativeNames.has(exec.name)) return 'Business tools are disabled during result submission';
     try {
       const assignment = this._assignment(row);
+      const native = row.nativeNames.has(exec.name) && row.role === ROLE.Agent;
+      const grant = native ? this.toolRegistry.get(exec.name) : undefined;
+      if (native && !grant) return 'Host tool grant is missing or revoked';
+      if (grant?.source === 'host') {
+        // A provider may disappear, be replaced, or be masked after a batch
+        // was accepted. Pin its original definition through Host wrappers.
+        const current = (this.ctx.tools ?? row.actx.tools).get(exec.name, row.agent);
+        const pin = row.pinned.get(exec.name);
+        if (!current || !pin || (current.origin ?? current) !== pin ||
+            (exec.definition && (exec.definition.origin ?? exec.definition) !== pin)) return 'Host tool is unavailable or its definition changed';
+      }
+      // External services can write outside the shell executor. Keep the
+      // built-in filesystem/shell policy in DSH; check both live bundles for
+      // generation and all non-read-only configurable tools.
+      if (grant && (grant.effects.includes('generate') || (grant.source === 'host' && !grant.readOnly))) {
+        const permissions = this.ctx.permissionPresets;
+        for (const session of [row.options.rootAgent.session, row.agent.session]) {
+          const sandbox = permissions.resolve(permissions.current(session)).sandbox;
+          if (!['workspace-write', 'danger-full-access'].includes(sandbox)) return `${exec.name} requires writable root and Agent sessions`;
+        }
+      }
       const coordinatorQuestion = row.role === ROLE.Coordinator && exec.name === 'ask_user_question';
       if (row.nativeNames.has(exec.name) && !coordinatorQuestion &&
           (row.role !== ROLE.Agent || assignment?.approved !== true || assignment?.status !== 'executing')) {
@@ -153,7 +189,8 @@ export class HostAdapter {
   }
 
   _assertSchemas(row) {
-    const names = agentToolNames(row.agent, this.ctx.tools);
+    const entries = agentToolDefinitions(row.agent, this.ctx.tools);
+    const names = entries.map(tool => tool.name);
     const actual = new Set(names);
     // A narrowed Agent shows only the native tools the signed task granted, plus its
     // own role tools. `row.expected` stays the full ceiling for the guard, so hiding a
@@ -172,6 +209,12 @@ export class HostAdapter {
     const fatal = missing.length || names.length !== actual.size || dangerous.length > 0;
     if (fatal) {
       throw new Error(`role ${row.role} schema mismatch; extra: ${(dangerous.length ? dangerous : extra).join(', ') || '(none)'}; missing: ${missing.join(', ') || '(none)'}. Own-scope tools cannot be hidden by restrict; use a role-safe preset.`);
+    }
+    for (const entry of entries) {
+      if (!row.nativeNames.has(entry.name) || this.toolRegistry.get(entry.name)?.source !== 'host') continue;
+      const definition = entry.origin ?? entry;
+      if (row.pinned.has(entry.name) && row.pinned.get(entry.name) !== definition) throw new Error(`Host tool definition changed: ${entry.name}`);
+      row.pinned.set(entry.name, definition);
     }
     const foreign = row.nativeRoot ? extra.filter(name => !ROOT_NATIVE_ALLOW.has(name)) : extra;
     row.foreignTools = foreign.length ? foreign : undefined;

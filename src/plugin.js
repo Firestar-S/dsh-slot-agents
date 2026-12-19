@@ -3,11 +3,21 @@ import { resolve } from 'node:path';
 import { AnchorStore } from './store/anchor.js';
 import { ModuleStore } from './runtime/module-store.js';
 import { ModuleRuntime, MODULE_RUNTIME_VERSION } from './runtime/module-runtime.js';
-import { AssetLibrary } from './module/assets.js';
+import { LayeredLibrary } from './module/layered-library.js';
 import { createSupervisedModuleSpec, normalizeModuleSpec } from './module/spec.js';
 import { installModuleDashboard } from './dashboard/module-server.js';
-import { NATIVE_TOOL_NAMES } from './core/taxonomy.js';
+import { DEFAULT_NATIVE_TOOL_NAMES } from './core/taxonomy.js';
 import { waitForAgentToolNames } from './runtime/agent-tools.js';
+import Schema from '@deepseek-ai/schemastery';
+import { createToolRegistry, HOST_TOOL_EFFECTS } from './core/tool-registry.js';
+
+export const Config = Schema.object({
+  globalLibrary: Schema.string().default('').description('可选的共享资料库绝对路径。仅供读取；留空不跨工作区检索。'),
+  hostTools: Schema.array(Schema.object({
+    name: Schema.string().required(), description: Schema.string(),
+    effects: Schema.array(Schema.union(HOST_TOOL_EFFECTS.map(effect => Schema.const(effect)))).required(),
+  })).default([]).description('显式允许 Agent 岗位使用的宿主工具；请核实全部副作用。'),
+});
 
 export const inject = ['commands', 'agents', 'agentPresets', 'storageDomain', 'systemPrompt', 'tools', 'permissionPresets', 'approval', 'timer', 'sessionQuery'];
 let activeRuntime = null;
@@ -15,7 +25,7 @@ export function currentRuntime() { return activeRuntime; }
 
 /** A native root composition, independent of any published module package. */
 export function defaultRootModule() {
-  const module = createSupervisedModuleSpec({ id: 'root', title: 'Slot Agents', tools: { allow: [...NATIVE_TOOL_NAMES], deny: [] } });
+  const module = createSupervisedModuleSpec({ id: 'root', title: 'Slot Agents', tools: { allow: [...DEFAULT_NATIVE_TOOL_NAMES], deny: [] } });
   module.positions.coordinator = { role: 'Coordinator' };
   module.positions.clerk = { role: 'Clerk' };
   module.entry = 'coordinator';
@@ -23,7 +33,8 @@ export function defaultRootModule() {
 }
 
 /** Native module Host lifecycle. Existing legacy roots are never rewritten. */
-export async function apply(ctx) {
+export async function apply(ctx, config = {}) {
+  const toolRegistry = createToolRegistry(config.hostTools);
   const anchor = await AnchorStore.open(ctx);
   const workspaceOf = agent => agent.session?.header?.cwd ?? process.cwd();
   const roots = {
@@ -34,7 +45,7 @@ export async function apply(ctx) {
     open: (rootId, agent) => ModuleStore.discover({ workspace: workspaceOf(agent), rootId, anchor }),
     exists: (rootId, agent) => ModuleStore.exists({ workspace: workspaceOf(agent), rootId }),
   };
-  const runtime = new ModuleRuntime(ctx, { roots, library: workspace => new AssetLibrary({ workspace }) });
+  const runtime = new ModuleRuntime(ctx, { roots, toolRegistry, library: workspace => new LayeredLibrary({ workspace, globalLibrary: config.globalLibrary }) });
   activeRuntime = runtime;
   const starts = new Map(), gates = new WeakSet(), gateDisposers = [];
   const isRoleSession = id => runtime.isRoleSession(id) || runtime.adapter.isRoleSession?.(id) === true;

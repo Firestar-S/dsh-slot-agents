@@ -20,12 +20,12 @@ import { ClerkService } from './clerk-service.js';
 import { GroupService } from './group-service.js';
 import { RecoveryAdmin } from './recovery-admin.js';
 import { provision, dispatchWork } from './provisioning-service.js';
-import { CALL_TERMINAL, DELIVERY_PENDING, NATIVE_TOOLS, NATIVE_TOOL_NAMES } from '../core/taxonomy.js';
+import { CALL_TERMINAL, DELIVERY_PENDING } from '../core/taxonomy.js';
+import { defaultToolRegistry } from '../core/tool-registry.js';
 import { AssetLibrary } from '../module/assets.js';
 import { createExecutionPlan, projectPositionInputs } from '../module/execution-plan.js';
 import { moduleLimits } from '../module/spec.js';
 import { ReviewService, nativeToolContracts } from './review-service.js';
-import { READ_ONLY_NATIVE_TOOLS } from '../module/review-policy.js';
 import { WorkPlanner } from './work-planner.js';
 import { ReviewSettlement } from './review-settlement.js';
 import { ResultService } from './result-service.js';
@@ -44,7 +44,7 @@ import { ModuleAuthoring } from '../module/authoring.js';
 import { resolveHandle } from './module-peers.js';
 import { submissionToolsFor, terminalToolFor } from './handoff-policy.js';
 
-export const MODULE_RUNTIME_VERSION = '0.6.1';
+export const MODULE_RUNTIME_VERSION = '0.7.0';
 const uid = prefix => `${prefix}-${randomUUID()}`;
 const token = task => ({ revision: task.revision, hash: task.hash });
 // A turn that keeps retrying the same failing tool makes no progress. Five
@@ -56,13 +56,12 @@ const MAX_TOOL_FAILURES = 5;
 const TURN_TOOL_LIMITS = Object.freeze({ [ROLE.Clerk]: 30, [ROLE.Reviewer]: 25, [ROLE.Supervisor]: 40, [ROLE.Provisioner]: 20 });
 const terminalCalls = CALL_TERMINAL;
 const taskDefinition = (target, objective, context, { constraints = [], acceptance = [] } = {}) => ({ target: { role: target }, objective, context, constraints, acceptance });
-const nativeExecutionTools = NATIVE_TOOLS;
-const READ_ONLY_NATIVE = new Set(READ_ONLY_NATIVE_TOOLS);
 /** Composition root and compatibility facade for serialized module operations. */
 export class ModuleRuntime {
-  constructor(ctx, { adapter, roots, library } = {}) {
+  constructor(ctx, { adapter, roots, library, toolRegistry = defaultToolRegistry } = {}) {
     this.ctx = ctx; this.rootFactory = roots;
-    this.adapter = adapter ?? new HostAdapter(ctx, { lifecycleOwnedByRuntime: true });
+    this.toolRegistry = toolRegistry;
+    this.adapter = adapter ?? new HostAdapter(ctx, { lifecycleOwnedByRuntime: true, toolRegistry });
     this.libraryFactory = library ?? (workspace => new AssetLibrary({ workspace }));
     this.roots = new Map(); this.members = new Map(); this.queues = new Map(); this.operations = new Set();
     this.roleSessionIds = new Set(); this.closed = false;
@@ -347,8 +346,9 @@ export class ModuleRuntime {
       }) : null;
       root.discovery = new ModuleDiscovery(root.library);
       root.monitor = new ModuleMonitor(record);
-      root.authoring = new ModuleAuthoring(record, root.library, { authorizePublish: ({ approval }) => this.publicationApprovals.has(approval) });
-      root.plan = createExecutionPlan(record.module);
+      root.toolRegistry = this.toolRegistry;
+      root.authoring = new ModuleAuthoring(record, root.library, { toolRegistry: this.toolRegistry, authorizePublish: ({ approval }) => this.publicationApprovals.has(approval) });
+      root.plan = createExecutionPlan(record.module, this.toolRegistry);
       if (!root.plan.roles[ROLE.Coordinator]) throw new Error('Root module requires a Coordinator entry position');
       this.roots.set(id, root);
       if (!restore) await root.ledger.registerActor({ id, role: ROLE.Coordinator });
@@ -358,7 +358,7 @@ export class ModuleRuntime {
       // read-only Host-authored metadata for planning, not executable grants.
       const toolRegistry = this.ctx.tools;
       const nativeCatalog = toolRegistry?.getAll || toolRegistry?.schemas ? await waitForAgentToolDefinitions(agent, toolRegistry) : [];
-      root.nativeToolCatalog = nativeCatalog.filter(tool => nativeExecutionTools.has(tool.name)).map(({ name, description, parameters }) => clone({ name, description, parameters }));
+      root.nativeToolCatalog = nativeCatalog.filter(tool => this.toolRegistry.has(tool.name)).map(({ name, description, parameters }) => clone({ name, description, parameters }));
       coordinator.row = await this.adapter.setupExisting(agent, this.options(root, coordinator));
       admitted.push(coordinator.row);
       root.coordinator = coordinator;
@@ -435,7 +435,7 @@ export class ModuleRuntime {
   options(root, member) {
     if (member.service === 'secretary') return this.secretary.options(root, member);
     const spec = this.memberSpec(root, member);
-    const nativeTools = member.role === ROLE.Agent ? (spec?.tools?.allow ?? []).filter(name => NATIVE_TOOL_NAMES.includes(name) && !(spec.tools.deny ?? []).includes(name)) : [];
+    const nativeTools = member.role === ROLE.Agent ? (spec?.tools?.allow ?? []).filter(name => this.toolRegistry.has(name) && !(spec.tools.deny ?? []).includes(name)) : [];
     return { id: member.id, role: member.role, rootAgent: root.agent, templateId: member.position,
       presetId: 'slot-agents-worker', nativeTools,
       prompt: buildRolePrompt({
@@ -469,6 +469,8 @@ export class ModuleRuntime {
     const a = member.assignment;
     if (a.callId) {
       const call = root.registry.callRecord(a.callId);
+      if (call?.readOnly && (member.packageTools?.some(tool => tool.name === name) ||
+        (this.toolRegistry.has(name) && !this.toolRegistry.isReadOnly(name)))) return false;
       if (!root.registry.instance(call.instanceId).activeCallIds.includes(call.id) || !['validating', 'running', 'waiting-request', 'paused'].includes(call.status)) return false;
       if (call.status === 'paused' && !['submit_result', 'submit_report', 'submit_request', 'inspect_assignment'].includes(name)) return false;
     }
@@ -478,7 +480,7 @@ export class ModuleRuntime {
       if (['call', 'execute', 'provision'].includes(a.purpose) && (task.status !== 'running' || task.dispatch?.agentId !== member.id)) return false;
     }
     const policy = this.memberSpec(root, member)?.tools;
-    const native = member.role === ROLE.Agent && (policy?.allow ?? []).includes(name) && !(policy?.deny ?? []).includes(name);
+    const native = member.role === ROLE.Agent && this.toolRegistry.has(name) && (policy?.allow ?? []).includes(name) && !(policy?.deny ?? []).includes(name);
     const packaged = member.packageTools?.some(tool => tool.name === name);
     if (native || packaged) {
       // A leaf entry call has no separate reviewed work plan: the reviewed call
@@ -486,7 +488,6 @@ export class ModuleRuntime {
       // still require the tool to be in the reviewed executionTools list.
       if (a.purpose === 'call' && member.role === ROLE.Agent && member.instanceId &&
           root.registry.instance(member.instanceId).module.entry === member.position) {
-        if (root.registry.callRecord(a.callId)?.readOnly && !READ_ONLY_NATIVE.has(name)) return false;
         return true;
       }
       const task = root.ledger.getTask(a.taskId);
@@ -505,10 +506,10 @@ export class ModuleRuntime {
     if (!member.assignment) return 'Unauthorized: NO_ACTIVE_ASSIGNMENT: this role has no active assignment.';
     // Native/package tool refusals have distinct causes; keep the generic Host
     // sentence for everything else so callers do not chase the wrong fix.
-    if (member.role === ROLE.Agent && (NATIVE_TOOLS.has(name) || member.packageTools?.some(tool => tool.name === name))) {
+    if (member.role === ROLE.Agent && (this.toolRegistry.has(name) || member.packageTools?.some(tool => tool.name === name))) {
+      const call = member.assignment.callId ? root.registry.callRecord(member.assignment.callId) : null;
+      if (call?.readOnly && !this.toolRegistry.isReadOnly(name)) return `Unauthorized: READ_ONLY_CALL: "${name}" is not available in a read-only call; use only granted read-only host tools.`;
       if (member.assignment.purpose === 'call') {
-        const call = member.assignment.callId ? root.registry.callRecord(member.assignment.callId) : null;
-        if (call?.readOnly) return `Unauthorized: READ_ONLY_CALL: "${name}" is not available in a read-only call; use read/glob/grep.`;
         return `Unauthorized: ENTRY_TOOL_NOT_GRANTED: "${name}" is not declared by the entry position's tool allow-list.`;
       }
       if (member.assignment.purpose === 'execute') {
@@ -702,9 +703,12 @@ export class ModuleRuntime {
       const material = await materializeSkill(skill.entry, { alias: `skill${index}`, authorize });
       member.packageTools.push(...material.tools); member.skillContext.push({ name: skill.name, context: material.context });
     }
-    if (instance.packageRoot && Object.keys(instance.module.tools).length) {
-      const selected = Object.fromEntries(Object.entries(instance.module.tools).filter(([name]) => spec.tools.allow.includes(name) && !spec.tools.deny.includes(name)));
-      member.packageTools.push(...await materializePackageTools({ ...instance.moduleRef, body: { tools: selected }, packageRoot: instance.packageRoot }, { alias: 'module', authorize }));
+    for (const [name, tool] of Object.entries(instance.module.tools)) {
+      if (!spec.tools.allow.includes(name) || spec.tools.deny.includes(name)) continue;
+      if (tool.source !== 'library' && !instance.packageRoot) continue;
+      const source = tool.source === 'library' ? await root.library.resolve('tools', tool.ref)
+        : { ...instance.moduleRef, body: { tools: { [name]: tool } }, packageRoot: instance.packageRoot };
+      member.packageTools.push(...await materializePackageTools(source, { alias: 'module', toolName: name, authorize }));
     }
     // Package tools are ours to wrap, so their calls are metered like management
     // tools. Raw Host tools (read/bash/...) are not interceptable here and stay
@@ -741,21 +745,19 @@ export class ModuleRuntime {
     });
     member.inputProjection = { inputs: projection.inputs, context: [...projection.context, ...(member.capabilityContext ?? [])] };
   }
-  /** Native tools an Agent may actually see for this call: the reviewed work
-   * order's executionTools, or read/glob/grep for a read-only entry call. The
-   * Host restriction hides native tools only; package tools keep their own
-   * reviewed grant. */
+  /** Host tool scope intersects the live registry, seat, call and reviewed
+   * order. Package scripts are separately denied in authorized() on readOnly. */
   nativeToolScope(root, member, call) {
     if (member.role !== ROLE.Agent || !call) return [];
     const spec = this.memberSpec(root, member);
-    const ceiling = (spec?.tools?.allow ?? []).filter(name => NATIVE_TOOL_NAMES.includes(name) && !(spec?.tools?.deny ?? []).includes(name));
+    const ceiling = (spec?.tools?.allow ?? []).filter(name => this.toolRegistry.has(name) && !(spec?.tools?.deny ?? []).includes(name)
+      && (!call.readOnly || this.toolRegistry.isReadOnly(name)));
     const work = (call.assignments ?? []).find(assignment => assignment.operation === 'work' && assignment.workerId === member.id
       && ['planned', 'working', 'awaiting-work'].includes(assignment.status));
     if (work?.taskId) {
       const task = root.ledger.getTask(work.taskId);
       return (task?.definition?.context?.executionTools ?? []).filter(name => ceiling.includes(name));
     }
-    if (call.readOnly) return ceiling.filter(name => READ_ONLY_NATIVE.has(name));
     return ceiling;
   }
 
@@ -772,7 +774,7 @@ export class ModuleRuntime {
     // queued delivery must show the seats as they are when the role reads it.
     const member = this.members.get(String(recipient?.agent?.id));
     const routed = member?.role === ROLE.Supervisor && member.instanceId
-      ? { ...value, roster: this.supervisorRoster(root, member.instanceId) }
+      ? { ...value, roster: this.supervisorRoster(root, member.instanceId, member.assignment?.callId && root.registry.callRecord(member.assignment.callId).readOnly) }
       : value;
     const message = this.adapter.followup(recipient, JSON.stringify(compactNotice(routed)), {
       source: systemNotice ? { kind: 'slot-agents', form: 'notice', summary: value.purpose }
@@ -923,7 +925,7 @@ export class ModuleRuntime {
     await this.validateResources(root, prepared.compiled);
     const exactModuleRef = moduleRef?.format === 'slot-agents/module' ? null : moduleRef;
     const { compiled: _meta, ...definition } = prepared.compiled;
-    const plan = createExecutionPlan(definition);
+    const plan = createExecutionPlan(definition, this.toolRegistry);
     if (plan.roles[ROLE.Coordinator]) throw new Error('Child module must have a Supervisor entry, not Coordinator. This package is a root composition: start a new Slot Agents root session instead of instantiating it as a child team.');
     // Every declared Agent position becomes a seat at provisioning. Reserve the
     // capacity before any registry or ledger mutation so a settled instance can
@@ -1033,7 +1035,7 @@ export class ModuleRuntime {
   }
   call(...args) { return this.calls.call(...args); }
   callChildren(...args) { return this.calls.callChildren(...args); }
-  async projectInputs(root, module, positionName, inputs, instanceId) {
+  async projectInputs(root, module, positionName, inputs, instanceId, readOnly = false) {
     const projected = await projectPositionInputs(module, positionName, inputs, {
       resolve: (type, ref) => root.library.resolve(type === 'document' ? 'documents' : type === 'skill' ? 'skills' : 'modules', ref),
     });
@@ -1044,19 +1046,21 @@ export class ModuleRuntime {
     // are listed separately from the static tools.allow/native contracts.
     const seats = instanceId ? this.instanceSessions(root, instanceId).filter(seat => seat.role === ROLE.Agent) : [];
     const packageTools = position => {
+      if (readOnly) return [];
       const seen = new Map();
       for (const seat of seats) if (seat.position === position) for (const tool of seat.packageTools ?? []) {
         if (!seen.has(tool.name)) seen.set(tool.name, { name: tool.name, description: tool.description ?? '' });
       }
       return [...seen.values()];
     };
+    const visible = spec => (spec.tools?.allow ?? []).filter(name => !readOnly || this.toolRegistry.isReadOnly(name));
     const positions = module.positions[positionName]?.role === ROLE.Supervisor
       ? Object.entries(module.positions).map(([name, spec]) => ({
         name, role: spec.role, context: spec.context ?? '',
-        tools: clone(spec.tools), consumes: clone(spec.consumes ?? []),
+        tools: { ...clone(spec.tools), allow: visible(spec) }, consumes: clone(spec.consumes ?? []),
         produces: clone(spec.produces ?? []), outputs: clone(spec.outputs ?? {}),
         ...(spec.role === ROLE.Agent ? {
-          nativeToolContracts: nativeToolContracts(root, (spec.tools?.allow ?? []).filter(name => !(spec.tools?.deny ?? []).includes(name))),
+          nativeToolContracts: nativeToolContracts(root, visible(spec).filter(name => !(spec.tools?.deny ?? []).includes(name))),
           ...(instanceId ? { packageTools: packageTools(name) } : {}),
         } : {}),
       })) : undefined;
@@ -1065,7 +1069,7 @@ export class ModuleRuntime {
   /** Live governance roster for one Supervisor. Sent with every Supervisor
    * delivery so seat ids, busy state and the current assignment cannot go stale
    * while a hire/release/work result is in flight. */
-  supervisorRoster(root, instanceId) {
+  supervisorRoster(root, instanceId, readOnly = false) {
     const reviewer = this.roleMember(root, instanceId, ROLE.Reviewer);
     const provisioner = this.roleMember(root, instanceId, ROLE.Provisioner);
     return {
@@ -1081,16 +1085,16 @@ export class ModuleRuntime {
           busy: seat.busy === true || Boolean(seat.callId) || Boolean(assignment),
           callId: seat.callId ?? null,
           assignment: assignment ? { purpose: assignment.purpose ?? null, taskId: assignment.taskId ?? null, callId: assignment.callId ?? null } : null,
-          packageTools: [...new Set((seat.packageTools ?? []).map(tool => tool.name))],
+          packageTools: readOnly ? [] : [...new Set((seat.packageTools ?? []).map(tool => tool.name))],
         };
       }),
     };
   }
   async callProjection(root, callId, positionName) {
     const call = root.registry.callRecord(callId), instance = root.registry.instance(call.instanceId);
-    const projection = await this.projectInputs(root, instance.module, positionName, call.inputs, call.instanceId);
+    const projection = await this.projectInputs(root, instance.module, positionName, call.inputs, call.instanceId, call.readOnly);
     if (instance.module.positions[positionName]?.role === ROLE.Supervisor) {
-      projection.governance = this.supervisorRoster(root, instance.id);
+      projection.governance = this.supervisorRoster(root, instance.id, call.readOnly);
     }
     return projection;
   }

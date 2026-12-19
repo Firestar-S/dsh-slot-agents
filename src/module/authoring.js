@@ -2,12 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { clone, canonical, sha256 } from '../store/canonical.js';
 import { rawHash } from '../store/crypto.js';
 import { normalizeModuleSpec } from './spec.js';
-import { normalizeSkillSpec, normalizeDocumentSpec } from './assets.js';
+import { normalizeSkillSpec, normalizeDocumentSpec, normalizeToolSpec } from './assets.js';
 import { normalizeExactRef, normalizePort, normalizeBinding } from './ports.js';
 import { createExecutionPlan } from './execution-plan.js';
 import { createCompositionPlan } from './wiring.js';
 
-const normalizers = Object.freeze({ modules: normalizeModuleSpec, skills: normalizeSkillSpec, documents: normalizeDocumentSpec });
+const normalizers = Object.freeze({ modules: normalizeModuleSpec, skills: normalizeSkillSpec, documents: normalizeDocumentSpec, tools: normalizeToolSpec });
 const own = (value, key) => Object.hasOwn(value, key);
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const assert = (condition, message) => { if (!condition) throw new TypeError(message); };
@@ -60,6 +60,10 @@ function draftTools(definition, files, errors) {
   for (const [name, tool] of Object.entries(tools)) {
     const path = `tools.${name}`;
     try {
+      if (definition.format === 'slot-agents/module' && tool?.source === 'library') {
+        normalizeExactRef(tool.ref);
+        continue;
+      }
       assert(object(tool) && Object.keys(tool).every(key => ['description', 'entry', 'inputSchema', 'outputSchema', 'timeoutMs'].includes(key)), `${path} has unsupported declaration fields`);
       assert(/^[A-Za-z_][A-Za-z0-9_-]{0,35}$/.test(name), `${path} has invalid tool name`);
       assert(nonempty(tool.description), `${path}.description must be nonempty`);
@@ -83,7 +87,8 @@ function draftTools(definition, files, errors) {
  * "user". Do not wire that capability to model-controlled strings or tool args.
  */
 export class ModuleAuthoring {
-  constructor(record, library, { authorizePublish = () => false } = {}) {
+  constructor(record, library, { authorizePublish = () => false, toolRegistry } = {}) {
+    this.toolRegistry = toolRegistry;
     assert(object(record) && library && typeof library.put === 'function' && typeof library.resolve === 'function', 'Runtime record and native AssetLibrary required');
     assert(typeof authorizePublish === 'function', 'authorizePublish must be a host function');
     record.assetDrafts ??= []; record.assetPublications ??= [];
@@ -161,18 +166,21 @@ export class ModuleAuthoring {
         if (draft.definition.extends) draftTools(compiled, draft.files, errors);
         const auditCompiled = (module, prefix = '') => {
           for (const reference of module.compiled.references) {
-            const kinds = { document: 'documents', skill: 'skills', module: 'modules' };
+            const kinds = { document: 'documents', skill: 'skills', module: 'modules', tool: 'tools' };
             const path = `${prefix}${reference.path}`;
             if (kinds[reference.kind]) addRef(kinds[reference.kind], reference.ref, path);
             else unresolvedReferences.push({ path, ref: reference.ref, message: 'Reference type has no native catalog resolver; host contract is required' });
           }
-          const execution = createExecutionPlan(module); checks.push({ check: 'execution-plan', path: prefix || 'module', valid: true, entry: execution.module.entry });
+          const execution = createExecutionPlan(module, this.toolRegistry); checks.push({ check: 'execution-plan', path: prefix || 'module', valid: true, entry: execution.module.entry });
           const composition = createCompositionPlan(module); checks.push({ check: 'composition', path: prefix || 'module', valid: true, order: composition.order });
           for (const [alias, child] of Object.entries(module.compiled.modules)) auditCompiled(child, `${prefix}uses.${alias}.`);
         };
         auditCompiled(compiled);
       } catch (error) { errors.push({ path: 'module', message: error.message }); }
     } else if (draft.kind === 'skills') draftTools(draft.definition, draft.files, errors);
+    else if (draft.kind === 'tools' && !own(draft.files, draft.definition.entry)) {
+      errors.push({ path: 'entry', message: 'Tool entry is missing from draft files' });
+    }
     for (const reference of references) {
       try { await this.library.resolve(reference.kind, reference.ref); }
       catch (error) { unresolvedReferences.push({ ...reference, message: error.message }); }

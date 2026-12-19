@@ -7,7 +7,8 @@ export { createCompositionPlan, resolveReadyInputs, resolveCompositionOutputs } 
 export { createExecutionPlan, projectPositionInputs } from './module/execution-plan.js';
 export { createInteraction, validateInteraction, projectInteraction, normalizeInteractionPayload, INTERACTION_VERSION, INTERACTION_KINDS } from './module/interaction.js';
 export { MODULE_ROLE_PROMPTS, MODULE_ROLE_TOOLS, MODULE_TOOL_CONTRACTS } from './module/role-contracts.js';
-export { normalizeSkillSpec, normalizeDocumentSpec, moduleCard } from './module/assets.js';
+export { normalizeSkillSpec, normalizeDocumentSpec, normalizeToolSpec, moduleCard } from './module/assets.js';
+export { createToolRegistry, defaultToolRegistry, HOST_TOOL_EFFECTS } from './core/tool-registry.js';
 export { suggestWiring } from './module/suggest.js';
 export { ModuleAuthoring } from './module/authoring.js';
 export { MODULE_RUNTIME_VERSION } from './runtime/module-runtime.js';

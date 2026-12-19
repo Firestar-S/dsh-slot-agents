@@ -12,6 +12,7 @@ import { readAssetDependencies } from './asset-dependencies.js';
 import { readTaskReports } from './task-reports.js';
 import { exportTaskReports } from './report-export.js';
 import { httpStatus } from '../core/errors.js';
+import { HOST_TOOL_EFFECTS, isConfigurableHostToolName } from '../core/tool-registry.js';
 
 const send = (res, status, body) => { res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end(JSON.stringify(body)); };
 const assert = (condition, message) => { if (!condition) throw new Error(message); };
@@ -39,6 +40,7 @@ const ROUTES = Object.freeze({
   instance: { fields: ['rootId', 'instanceId', 'offset', 'limit'] },
   call: { fields: ['rootId', 'callId', 'offset', 'limit'] },
   assets: { fields: ['rootId', 'kind', 'query'] },
+  'tool-catalog': { fields: ['rootId'] },
   asset: { fields: ['rootId', 'kind', 'id', 'revision', 'hash', 'offset', 'limit'] },
   'module-interface': { fields: ['rootId', 'id', 'revision', 'hash'] },
   'asset-versions': { fields: ['rootId', 'kind', 'id'] },
@@ -289,7 +291,7 @@ export function moduleDashboardHandler(ctx, runtime, operation, options = {}) {
         return send(res, 200, { ok: true, result });
       }
       if (operation === 'asset-quarantine') {
-        assert(['modules', 'skills', 'documents'].includes(args.kind), 'Unknown asset kind');
+        assert(['modules', 'skills', 'documents', 'tools'].includes(args.kind), 'Unknown asset kind');
         assert(typeof args.id === 'string' && args.id, 'asset id required');
         assert(Number.isSafeInteger(args.revision) && args.revision >= 1, 'asset revision required');
         assert(/^[a-f0-9]{64}$/.test(args.hash ?? ''), 'Exact asset hash required');
@@ -315,6 +317,23 @@ export function moduleDashboardHandler(ctx, runtime, operation, options = {}) {
         const value = root.registry.callRecord(args.callId);
         return send(res, 200, { call: clone(value), page: page(value, args) });
       }
+      if (operation === 'tool-catalog') {
+        assert(Object.keys(args).every(key => route.fields.includes(key)), 'Unknown request field');
+        const grants = runtime.toolRegistry.list();
+        // Discovery is advisory. Never return host objects, executors or tool parameters.
+        let discovered;
+        try { discovered = runtime.adapter?.discoverHostTools?.(); } catch { /* still show policy */ }
+        const candidates = new Map((discovered ?? []).map(tool => [tool.name, tool.description]));
+        const entries = grants.map(({ name, description, effects, readOnly, source }) => {
+          const found = candidates.has(name);
+          candidates.delete(name);
+          return { name, description, effects, readOnly, source, registered: true, found };
+        });
+        for (const [name, description] of candidates) {
+          if (isConfigurableHostToolName(name)) entries.push({ name, description, source: 'host', registered: false, found: true });
+        }
+        return send(res, 200, { entries, effects: HOST_TOOL_EFFECTS, discoveryAvailable: Array.isArray(discovered) });
+      }
       if (operation === 'assets') {
         const library = root.library ?? new AssetLibrary({ workspace: options.workspaceOf?.(root.agent) ?? root.agent.session.header.cwd });
         const discovery = root.discovery ?? new ModuleDiscovery(library);
@@ -328,7 +347,7 @@ export function moduleDashboardHandler(ctx, runtime, operation, options = {}) {
       }
       if (operation === 'asset-versions') {
         assert(Object.keys(args).every(key => ['rootId', 'kind', 'id'].includes(key)), 'Unknown request field');
-        assert(['modules', 'skills', 'documents'].includes(args.kind), 'Unknown asset kind');
+        assert(['modules', 'skills', 'documents', 'tools'].includes(args.kind), 'Unknown asset kind');
         assert(typeof args.id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(args.id), 'Exact asset id required');
         const listing = await root.library.list(args.kind);
         const versions = listing.entries.filter(entry => entry.id === args.id).map(entry => ({ id: entry.id, revision: entry.revision, hash: entry.hash,
@@ -345,7 +364,7 @@ export function moduleDashboardHandler(ctx, runtime, operation, options = {}) {
       if (operation === 'asset') {
         const ref = normalizeExactRef({ id: args.id, revision: Number(args.revision), hash: args.hash });
         const entry = await root.library.resolve(args.kind ?? 'modules', ref);
-        return send(res, 200, { ref, kind: args.kind ?? 'modules', page: page(entry.body, args) });
+        return send(res, 200, { ref, scope: entry.scope, kind: args.kind ?? 'modules', page: page(entry.body, args) });
       }
       return send(res, 404, { error: 'Unknown operation' });
     } catch (error) { return send(res, httpStatus(error), { error: error.message, ...(error.code ? { code: error.code } : {}) }); }

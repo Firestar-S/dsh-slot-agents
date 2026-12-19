@@ -25,7 +25,7 @@ export class CallService {
         throw new Error(`Call objective pins an invalid revision for ${id}: ${match[2]}`);
       }
       let resolved = false;
-      for (const kind of ['modules', 'skills', 'documents']) {
+      for (const kind of ['modules', 'skills', 'documents', 'tools']) {
         try { await root.library.resolve(kind, { id, revision, hash }); resolved = true; break; } catch { /* try the next kind */ }
       }
       if (!resolved) {
@@ -57,10 +57,10 @@ export class CallService {
     const entryName = instance.module.entry, entryRole = instance.module.positions[entryName]?.role;
     const entryAgent = entryRole === ROLE.Agent;
     const supervisorPosition = Object.entries(instance.module.positions).find(([, position]) => position.role === ROLE.Supervisor)?.[0];
-    const projected = await this.ports.projectInputs(root, instance.module, entryAgent ? entryName : supervisorPosition, selectedInputs, instance.id);
     let compositionAlias = null;
     if (member.role === ROLE.Supervisor && member.assignment?.callId) {
       const parent = root.registry.callRecord(member.assignment.callId);
+      readOnly ||= parent.readOnly === true;
       compositionAlias = parent.composition && Object.entries(parent.composition.instances).find(([, id]) => id === instanceId)?.[0] || null;
       if (compositionAlias) {
         const expected = this.ports.composition.inputs(root, parent.id, compositionAlias);
@@ -68,6 +68,7 @@ export class CallService {
         if (parent.composition.calls[compositionAlias]) throw new Error('Composition call selection is already fixed');
       }
     }
+    const projected = await this.ports.projectInputs(root, instance.module, entryAgent ? entryName : supervisorPosition, selectedInputs, instance.id, readOnly);
     return { ownerId, instance, objective, inputs, constraints, acceptance, taskIds, readOnly, entryAgent, projected, compositionAlias };
   }
   async commitCall(root, member, prepared) {

@@ -365,7 +365,29 @@ test('packaged skill implementation is disclosed in review then authorized only 
   assert.equal(h.root.registry.callRecord(call.callId).status, 'succeeded');
 });
 
-test('readOnly call keeps the instance-bound skill package tool in the reviewed plan', async t => {
+for (const readOnly of [false, true]) test(`independent tool exact reference reaches authorized Agent only: readOnly=${readOnly}`, async t => {
+  const h = await harness(t, { configure: async (module, library) => {
+    const tool = await library.put('tools', { format: 'slot-agents/tool', version: 1, id: 'counter', description: 'Count text', entry: 'count.mjs',
+      inputSchema: { type: 'object', required: ['text'] }, outputSchema: { type: 'object', required: ['count'] } },
+    { files: { 'count.mjs': 'let s="";for await(const c of process.stdin)s+=c;console.log(JSON.stringify({count:JSON.parse(s).text.length}))' } });
+    module.tools = { count_text: { source: 'library', ref: exact(tool) } };
+    module.positions.worker.tools.allow.push('count_text');
+  } });
+  const instanceId = await h.instantiate('counter', 'fixed');
+  await h.invoke(h.root.coordinator, 'call_module', { instanceId, objective: 'Count', inputs: { question: 'abc' }, readOnly });
+  await h.planWork(h.role(instanceId, 'Supervisor'), instanceId, [{ objective: 'Count characters' }]);
+  const reviewer = h.role(instanceId, 'Reviewer');
+  const plan = latestMessage(reviewer).inputs.definition.context;
+  await h.invoke(reviewer, 'submit_review', { verdict: 'approve' });
+  const worker = h.runtime.instanceSessions(h.root, instanceId).find(member => member.role === 'Agent');
+  const tool = worker.packageTools.find(item => item.name.includes('count_text'));
+  assert.equal(plan.executionTools.includes(tool.name), !readOnly);
+  const result = tool.execute({ text: 'abc' }, { agent: worker.row.agent, signal: new AbortController().signal });
+  if (readOnly) await assert.rejects(result, /Unauthorized package tool/);
+  else assert.match(JSON.stringify(await result), /count.*3/);
+});
+
+test('readOnly call excludes the instance-bound skill script from review, dispatch and actual execution', async t => {
   const h = await harness(t, { configure: async (module, library) => {
     const skill = await library.put('skills', { format: 'slot-agents/skill', version: 1, id: 'readonly-echo-skill', context: 'Echo the supplied text using the declared tool.', tools: { echo: { description: 'Echo JSON text', entry: 'echo.mjs', inputSchema: { type: 'object', required: ['text'], properties: { text: { type: 'string' } }, additionalProperties: false }, outputSchema: { type: 'object', required: ['text'], properties: { text: { type: 'string' } }, additionalProperties: false } } } }, { files: { 'echo.mjs': 'let text=""; for await (const part of process.stdin) text+=part; const input=JSON.parse(text); process.stdout.write(JSON.stringify({text:input.text}));\n' } });
     module.interface.inputs.skill = { type: 'skill', required: true, binding: 'instance', default: exact(skill) };
@@ -373,16 +395,19 @@ test('readOnly call keeps the instance-bound skill package tool in the reviewed 
   } });
   const instanceId = await h.instantiate('readonly-package', 'fixed');
   const call = await h.invoke(h.root.coordinator, 'call_module', { instanceId, objective: 'Read-only packaged echo', inputs: { question: 'echo' }, readOnly: true });
-  await h.planWork(h.role(instanceId, 'Supervisor'), instanceId, [{ objective: 'Call disclosed echo tool within read-only scope' }]);
+  const positions = latestMessage(h.role(instanceId, 'Supervisor')).inputs.positions;
+  assert.deepEqual(positions.find(position => position.role === 'Agent').packageTools, []);
+  await h.planWork(h.role(instanceId, 'Supervisor'), instanceId, [{ objective: 'Answer without scripts' }]);
   const reviewer = h.role(instanceId, 'Reviewer'), reviewed = latestMessage(reviewer);
   const executionTools = reviewed.inputs.definition.context.executionTools;
-  const packageName = executionTools.find(name => name.includes('echo'));
-  assert.ok(packageName, 'readOnly must not drop the instance-bound package tool');
+  assert.ok(!executionTools.some(name => name.includes('echo')));
   assert.ok(!executionTools.includes('write') && !executionTools.includes('bash'), 'native write tools stay excluded');
   await h.invoke(reviewer, 'submit_review', { verdict: 'approve' });
   const worker = h.runtime.instanceSessions(h.root, instanceId).find(member => member.role === 'Agent');
-  const tool = worker.row.options.tools.find(item => item.name === packageName);
-  assert.ok(tool, 'the reviewed package tool is mounted for the read-only work');
+  const tool = worker.packageTools.find(item => item.name.includes('echo'));
+  assert.ok(tool, 'the instance still owns the script');
+  const exec = { agent: worker.row.agent, signal: new AbortController().signal };
+  await assert.rejects(tool.execute({ text: 'must not run' }, exec), /Unauthorized package tool/);
   await h.invoke(worker, 'submit_result', { outputs: { answer: { text: 'observed' } } });
   const supervisor = h.role(instanceId, 'Supervisor');
   await h.invoke(supervisor, 'accept_work', { taskId: latestMessage(supervisor).inputs.workId, decision: 'accept' }, { end: false });

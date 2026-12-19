@@ -1,7 +1,7 @@
 import { normalizeExactRef } from '../module/ports.js';
 
-const depKinds = new Set(['modules', 'skills', 'documents']);
-const depFormats = { modules: 'slot-agents/module', skills: 'slot-agents/skill', documents: 'slot-agents/document' };
+const depFormats = { modules: 'slot-agents/module', skills: 'slot-agents/skill', documents: 'slot-agents/document', tools: 'slot-agents/tool' };
+const depKinds = new Set(Object.keys(depFormats));
 const depObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 // JSON tuple encoding cannot conflate kinds, revisions, hashes or delimiters.
 const depKey = (kind, ref) => JSON.stringify([kind, ref.id, ref.revision, ref.hash]);
@@ -48,7 +48,7 @@ export async function readAssetDependencies(library, { kind, ref }, { maxNodes =
       if (typeof body.title === 'string') node.title = body.title;
       node.status = 'resolved';
     } catch (error) { fail(key, ...depFailure(error)); return; }
-    if (nodeKind === 'skills' || nodeKind === 'documents') return;
+    if (nodeKind !== 'modules') return;
     active.add(key);
     const follow = async (targetKind, targetRef, relation, position) => {
       let exactTarget;
@@ -64,6 +64,9 @@ export async function readAssetDependencies(library, { kind, ref }, { maxNodes =
       }
     };
     if (body.extends != null) await follow(nodeKind, body.extends, 'extends');
+    for (const [alias, tool] of Object.entries(body.tools ?? {})) {
+      if (tool?.source === 'library') await follow('tools', tool.ref, 'tools', alias);
+    }
     {
       if (body.uses !== undefined && !depObject(body.uses)) fail(key, 'INVALID_REFERENCE', 'An authored module dependency map is invalid.');
       else for (const [alias, use] of Object.entries(body.uses ?? {})) await follow('modules', use?.module, 'module', alias);

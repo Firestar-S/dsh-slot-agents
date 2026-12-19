@@ -3,6 +3,7 @@ import { OrganizationTree, RequestInbox, HandoffSummary, WORKBENCH_STYLE, member
 import { owned, canRetry, filterCalls, createStateLoader, operationalSummary, instanceTone, taskPhase, taskHasAnomaly, taskConfirmable, taskPaused, taskCancelled, taskLabel } from './workbench-model.js';
 import { Icon, StatusPill, Stat, CardHead, Empty, OVERVIEW_STYLE, shortId } from './overview.js';
 import { AssetWorkspace } from './asset-workspace.js';
+import { ToolManager } from './tool-manager.js';
 import { TaskDossier } from './dossier.js';
 import { TaskDetail, TASK_DETAIL_STYLE } from './task-detail.js';
 import { saStatusLabel, saInstanceStatusLabel, saRoleLabel, saDeliveryPurposeLabel, saPauseReasonLabel } from './zh-cn.js';
@@ -373,6 +374,7 @@ export function ModuleView({ sessionId, session, ctx }) {
     ...[
       ['runtime', '运行工作台'],
       ['assets', '资产工作区'],
+      ['tools', '工具管理'],
       ['dossier', '任务详情'],
       ['storage', '存储管理'],
     ].map(([id, label]) => button(label, () => {
@@ -469,6 +471,7 @@ export function ModuleView({ sessionId, session, ctx }) {
         tabs,
         storagePanel,
         assetsPanel,
+        workspaceTab === 'tools' ? h(ToolManager, { key: rootId, rootId, request: scopedRequest }) : null,
         dossierPanel,
         runtimeGrid,
         rawDetail)));

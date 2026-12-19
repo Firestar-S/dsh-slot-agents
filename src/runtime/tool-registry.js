@@ -46,7 +46,7 @@ const tools = {
   inspect_module: { run: async ({ root, args }) => (await root.library.resolve('modules', args.module)).body },
   check_module: { run: async ({ root, ports, args }) => {
     const entry = await root.library.compile(args.module);
-    createExecutionPlan(entry.compiled);
+    createExecutionPlan(entry.compiled, root.toolRegistry);
     await ports.validateResources(entry.compiled);
     return { ok: true, module: args.module, checks: entry.compiled.compiled.typeChecks };
   } },

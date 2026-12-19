@@ -54,7 +54,7 @@ export class ClerkService {
     const results = [];
     // "all" never scans session history: task recall uses clerk_task_search on
     // archived summaries, and raw evidence is read by exact receipt only.
-    for (const kind of scope === 'all' ? ['modules', 'skills', 'documents'] : [scope]) {
+    for (const kind of scope === 'all' ? ['modules', 'skills', 'documents', 'tools'] : [scope]) {
       if (kind === 'witness') {
         if (!root.history) throw new Error('Native history query service unavailable');
         const call = root.registry.callRecord(args.callId ?? query.witnessCallId);

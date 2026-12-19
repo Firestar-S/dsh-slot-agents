@@ -3,7 +3,7 @@ import { canonical, clone } from '../store/canonical.js';
 import { moduleCard } from './assets.js';
 import { normalizeExactRef } from './ports.js';
 
-const KINDS = new Set(['modules', 'skills', 'documents']);
+const KINDS = new Set(['modules', 'skills', 'documents', 'tools']);
 const assert = (condition, message) => { if (!condition) throw new TypeError(message); };
 const refOf = entry => ({ id: entry.id, revision: entry.revision, hash: entry.hash });
 const keyOf = ref => canonical(ref);
@@ -91,7 +91,7 @@ export class ModuleDiscovery {
         // Search/list may contain an older valid revision under a corrupt newer
         // one. Always reselect through the library's fail-closed latest lookup.
         const entry = await this.#library.latest(kind, id);
-        record.cards.push(metadata(kind, entry));
+        record.cards.push({ ...metadata(kind, entry), ...(entry.scope ? { scope: entry.scope } : {}) });
         this.#source(record, refOf(entry));
       } catch (error) {
         if (error.code !== 'PACKAGE_NOT_FOUND' || !coverage.complete) {
@@ -127,7 +127,7 @@ export class ModuleDiscovery {
     const source = this.#source(record, ref);
     let content;
     try {
-      const entry = await this.#library.get(record.kind, ref.id, ref.revision);
+      const entry = this.#library.resolve ? await this.#library.resolve(record.kind, ref) : await this.#library.get(record.kind, ref.id, ref.revision);
       assert(entry.hash === ref.hash, 'Exact package digest mismatch');
       content = canonical(entry.body);
       // Never stitch pagination across two different byte/semantic snapshots.

@@ -1,6 +1,6 @@
 import { clone } from '../store/canonical.js';
 import { ROLE } from '../core/roles.js';
-import { NATIVE_TOOLS } from '../core/taxonomy.js';
+import { defaultToolRegistry } from '../core/tool-registry.js';
 import { moduleLimits } from '../module/spec.js';
 import { policyApprovalFor, stageOf } from '../module/review-policy.js';
 import { agentToolDefinitions } from './agent-tools.js';
@@ -8,16 +8,26 @@ import { agentToolDefinitions } from './agent-tools.js';
 const token = task => ({ revision: task.revision, hash: task.hash });
 /** Host-authored capability data, not another role's context or an authority grant. */
 export function nativeToolContracts(root, names = []) {
-  const requested = new Set(names.filter(name => NATIVE_TOOLS.has(name)));
+  const registry = root.toolRegistry ?? defaultToolRegistry;
+  const requested = new Set(names.filter(name => registry.has(name)));
   if (!requested.size) return [];
   let catalog = root.nativeToolCatalog;
   if (!catalog) {
     try { catalog = root.agent ? agentToolDefinitions(root.agent) : []; }
     catch { catalog = []; }
   }
-  return catalog
-    .filter(tool => requested.has(tool.name))
+  const contracts = catalog.filter(tool => requested.has(tool.name))
     .map(({ name, description, parameters }) => clone({ name, description, parameters }));
+  // Worker-only Host tools need not appear in the Coordinator's own catalog.
+  for (const name of requested) {
+    const policy = registry.get(name);
+    if (policy.source !== 'host') continue;
+    const contract = contracts.find(tool => tool.name === name);
+    const details = { effects: [...policy.effects], readOnly: policy.readOnly };
+    if (contract) Object.assign(contract, details);
+    else contracts.push({ name, description: policy.description, ...details });
+  }
+  return contracts;
 }
 
 export class ReviewService {

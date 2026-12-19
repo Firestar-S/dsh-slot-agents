@@ -1,7 +1,6 @@
 import { clone } from '../store/canonical.js';
 import { ROLE } from '../core/roles.js';
 import { createExecutionPlan } from '../module/execution-plan.js';
-import { NATIVE_TOOL_NAMES } from '../core/taxonomy.js';
 
 const token = task => ({ revision: task.revision, hash: task.hash });
 
@@ -11,7 +10,7 @@ export async function provision(runtime, root, member) {
   if (context.operation === 'instantiate') {
     const instance = root.registry.instance(context.instanceId);
     if (instance.status !== 'creating') throw new Error('Instance creation already consumed');
-    const plan = createExecutionPlan(instance.module);
+    const plan = createExecutionPlan(instance.module, root.toolRegistry);
     let reviewer, provisioner, supervisor;
     const displayNameFor = position => position ? instance.module.positions[position]?.displayName ?? null : null;
     try {
@@ -119,7 +118,9 @@ export async function dispatchWork(runtime, root, call, work, worker) {
   // review projection is built, do not silently widen the signed tool list.
   const declared = work.definition.context.executionTools;
   const extras = worker.packageTools?.map(tool => tool.name) ?? [];
-  if (extras.some(name => !declared.includes(name))) throw new Error('Package tool names must be included in reviewed execution capabilities');
+  if (call.readOnly) {
+    if (extras.some(name => declared.includes(name))) throw new Error('Read-only work cannot execute package tools');
+  } else if (extras.some(name => !declared.includes(name))) throw new Error('Package tool names must be included in reviewed execution capabilities');
   const position = root.registry.instance(call.instanceId).module.positions[worker.position] ?? worker.capability;
   if (!position) throw new Error(`Unknown module position ${worker.position}`);
   // Durable recall pointer: even after the seat is retired, Clerk can read this

@@ -4,6 +4,7 @@ import { mkdtemp, access, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ModuleAuthoring } from '../../src/module/authoring.js';
+import { ModuleDiscovery } from '../../src/module/discovery.js';
 import { AssetLibrary } from '../../src/module/assets.js';
 import { createSupervisedModuleSpec } from '../../src/module/spec.js';
 
@@ -19,6 +20,31 @@ async function fixture(options = {}) {
 const document = id => ({ format: 'slot-agents/document', version: 1, id, text: 'Document text' });
 const tool = entry => ({ description: 'Echo JSON', entry, inputSchema: { type: 'object' }, outputSchema: { type: 'object' } });
 const skill = (id, tools = {}) => ({ format: 'slot-agents/skill', version: 1, id, context: 'Skill context', tools });
+
+test('standalone tools: review exact source before publishing and referring from a module', async () => {
+  const approval = {};
+  const { author, library } = await fixture({ authorizePublish: request => request.approval === approval });
+  const body = { format: 'slot-agents/tool', version: 1, id: 'echo', ...tool('bin/echo.mjs') };
+  const missing = author.draft('tools', body);
+  assert.equal((await author.preview(missing.id)).valid, false);
+  const draft = author.draft('tools', body, { 'bin/echo.mjs': 'throw Error("not for preview")' });
+  const preview = await author.preview(draft.id);
+  assert.equal(preview.valid, true);
+  assert.equal(preview.authoredCodeExecuted, false);
+  const request = { approvedBy: 'user', expectedHash: preview.contentHash };
+  await assert.rejects(author.publish(draft.id, request), /denied/);
+  const published = await author.publish(draft.id, { ...request, approval });
+  const discovery = new ModuleDiscovery(library);
+  const receipt = await discovery.query({ kind: 'tools', query: 'echo' });
+  assert.deepEqual(receipt.cards.map(exact), [exact(published)]);
+  await discovery.read({ receiptId: receipt.receiptId, kind: 'tools', ref: exact(published) });
+  const module = createSupervisedModuleSpec({ id: 'with-tools', tools: { allow: ['echo'], deny: [] } });
+  module.tools = { echo: { source: 'library', ref: exact(published) } };
+  const check = await author.preview(author.draft('modules', module).id);
+  assert.equal(check.valid, true, JSON.stringify(check));
+  module.tools.echo.ref.hash = 'b'.repeat(64);
+  assert.equal((await author.preview(author.draft('modules', module).id)).valid, false);
+});
 
 test('all native asset drafts normalize into record but stay absent from published catalog', async () => {
   const h = await fixture();

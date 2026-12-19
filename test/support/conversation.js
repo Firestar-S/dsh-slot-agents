@@ -61,7 +61,7 @@ export function rootModuleSpec() {
  * calls, so the exact arguments a model would send (including wrong ones) are
  * part of the test instead of being assumed correct.
  */
-export async function conversation(t, { seed = true } = {}) {
+export async function conversation(t, { seed = true, toolRegistry } = {}) {
   const workspace = await mkdtemp(join(tmpdir(), 'module-conversation-'));
   const anchor = new MemoryAnchor(), adapter = mockAdapter(), library = new AssetLibrary({ workspace });
   if (seed) await seedModules({ destinationLibrary: join(workspace, 'library'), apply: true });
@@ -92,7 +92,7 @@ export async function conversation(t, { seed = true } = {}) {
   };
   const ctx = { on, agents: { get: id => id === agent.id ? agent : undefined }, get: () => ({}) };
   const runtime = new ModuleRuntime(ctx, {
-    adapter, library: () => library,
+    adapter, toolRegistry, library: () => library,
     roots: { initialize: (rootId, _agent, module) => ModuleStore.initialize({ workspace, rootId, key: 'a'.repeat(64), anchor, module }) },
   });
   // The Host installs the runtime listeners; tests must do the same or lifecycle

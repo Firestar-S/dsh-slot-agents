@@ -2,8 +2,8 @@ import { join } from 'node:path';
 
 /** Native asset packages and per-root runtime records share one workspace library. */
 export const LIBRARY_ROOT_NAME = 'library';
-export const LIBRARY_CATEGORIES = Object.freeze({ document: 'document', skill: 'skill', module: 'module', taskRecord: 'task-record' });
-export const CATALOG_KINDS = Object.freeze({ documents: 'document', skills: 'skill', modules: 'module' });
+export const LIBRARY_CATEGORIES = Object.freeze({ document: 'document', skill: 'skill', module: 'module', tool: 'tool', taskRecord: 'task-record' });
+export const CATALOG_KINDS = Object.freeze({ documents: 'document', skills: 'skill', modules: 'module', tools: 'tool' });
 const text = (value, label) => {
   if (typeof value !== 'string' || !value) throw new TypeError(`${label} must be a non-empty string`);
   return value;

@@ -88,7 +88,7 @@ export const saApiErrorLabel = (status, message) => {
   return typeof message === 'string' && message ? saZhLabel(known, message) : `请求失败（HTTP ${status}）`;
 };
 
-export const saAssetKindLabel = value => saZhLabel({ modules: '模块', skills: '技能', documents: '文档' }, value);
+export const saAssetKindLabel = value => saZhLabel({ modules: '模块', skills: '技能', documents: '文档', tools: '独立工具包' }, value);
 export const saPortTypeLabel = value => saZhLabel({
   string: '字符串', text: '文本', number: '数字', integer: '整数', boolean: '布尔值', object: '对象', array: '数组',
   enum: '枚举', json: 'JSON', document: '文档', skill: '技能', artifact: '产物', agent: '代理', module: '模块', opaque: '不透明类型',

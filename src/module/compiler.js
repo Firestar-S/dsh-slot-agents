@@ -83,6 +83,16 @@ export async function compileModule(input, options = {}) {
       if (!seenRefs.has(key)) { references.push({ kind, ref: exact, path }); seenRefs.add(key); }
     };
     for (const reference of expanded.references) audit(reference.kind, reference.ref, reference.path);
+    for (const [name, tool] of Object.entries(spec.tools)) {
+      if (tool.source !== 'library') continue;
+      const { ref } = tool;
+      assert(typeof options.resolveTool === 'function', `resolveTool is required for ${ref.id}`);
+      const entry = await options.resolveTool(clone(ref));
+      assert(entry?.id === ref.id && entry.revision === ref.revision && entry.hash === ref.hash &&
+        entry.body?.format === 'slot-agents/tool' && entry.body.id === ref.id && entry.body.version === 1,
+      `Tool resolver does not match exact reference ${ref.id}`);
+      audit('tool', ref, `tools.${name}.ref`);
+    }
     const auditPorts = (ports, path) => {
       for (const [name, port] of Object.entries(ports)) if (own(port, 'default')) {
         const binding = normalizeBinding(port, port.default);

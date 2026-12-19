@@ -37,6 +37,19 @@ function normalizeToolDeclaration(value, name) {
   return { ...value, timeoutMs };
 }
 
+function standaloneDeclaration({ format, version, id, title, tags, ...implementation }) {
+  assert(format === 'slot-agents/tool' && version === 1, 'Unsupported standalone tool format');
+  return normalizeToolDeclaration(implementation, id);
+}
+
+export function normalizeToolSpec(input) {
+  const value = clone(input);
+  assert(object(value) && typeof value.id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value.id), 'Invalid tool id');
+  const { id, title = id, tags = [] } = value;
+  assert(typeof title === 'string' && title.trim() && Array.isArray(tags) && tags.every(t => typeof t === 'string' && t.trim()), 'Invalid tool metadata');
+  return { format: 'slot-agents/tool', version: 1, id, title, tags, ...standaloneDeclaration(value) };
+}
+
 async function readRegular(path) {
   const info = await lstat(path);
   assert(info.isFile() && !info.isSymbolicLink(), `Tool package file must be regular, not a symlink: ${path}`);
@@ -105,7 +118,11 @@ async function entryPath(entry, declaration, localName) {
       assert(value.hash === ref.hash, 'Tool base package digest mismatch');
       return value;
     };
-    definition = await compileModule(definition, { resolveModule: resolveRef('modules') });
+    definition = await compileModule(definition, { resolveModule: resolveRef('modules'), resolveTool: resolveRef('tools') });
+  }
+  if (definition.format === 'slot-agents/tool') {
+    assert(manifest.kind === 'tools' && definition.id === entry.id, 'Tool package identity mismatch');
+    definition = { tools: { [localName]: standaloneDeclaration(definition) } };
   }
   assert(object(definition.tools) && Object.hasOwn(definition.tools, localName) &&
     canonical(declaration) === canonical(normalizeToolDeclaration(definition.tools[localName], localName)), 'Tool declaration identity mismatch');
@@ -190,12 +207,13 @@ export function hostOutputSchema(schema) {
   return result;
 }
 
-export async function materializePackageTools(entry, { alias, authorize } = {}) {
+export async function materializePackageTools(entry, { alias, authorize, toolName = 'run' } = {}) {
   assert(entry && typeof entry.packageRoot === 'string' && entry.packageRoot && object(entry.body), 'A verified native package entry is required');
   // Asset ids allow hyphens, dots, numeric prefixes and longer names than Host
   // aliases. Keep already valid aliases stable; hash the rest without collisions.
   alias ??= /^[A-Za-z][A-Za-z0-9_]{0,23}$/.test(entry.id) ? entry.id : `pkg_${sha256(entry.id).slice(0, 20)}`;
   const body = clone(entry.body);
+  if (body.format === 'slot-agents/tool') body.tools = { [toolName]: standaloneDeclaration(body) };
   const pinned = clone({ id: entry.id, revision: entry.revision, hash: entry.hash, packageRoot: entry.packageRoot });
   assert(object(body.tools ?? {}), 'Package tools must be declarations, not a policy list');
   const tools = [];

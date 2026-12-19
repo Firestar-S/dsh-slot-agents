@@ -35,6 +35,7 @@ for (const [kind, category] of Object.entries(PACKAGE_KINDS)) {
   test(`${kind}: native manifest, raw bytes, package refs and retrieval`, async (t) => {
     const { workspace, store } = await fixture(t);
     const body = definition('with/path', { format: `slot-agents/${category}`, tools: { arbitrary: { entry: 'code/tool.mjs' } } });
+    if (kind === 'tools') body.entry = 'code/tool.mjs';
     const binary = Buffer.from([0, 255, 128, 10]);
     const entry = await store.put(kind, body, { files: { 'code/tool.mjs': 'throw new Error("must never run");\n', 'data/raw.bin': binary } });
     assert.equal(entry.revision, 1);

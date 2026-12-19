@@ -2,7 +2,13 @@ import { h, useEffect, useState } from './react.js';
 import { DependencyView } from './dependency-view.js';
 import { saAssetKindLabel } from './zh-cn.js';
 
-export const ASSET_KINDS = ['modules', 'skills', 'documents'];
+export const ASSET_KINDS = ['modules', 'skills', 'documents', 'tools'];
+export function packageToolExample({ id, revision, hash }) {
+  return {
+    tools: { custom_tool: { source: 'library', ref: { id, revision, hash } } },
+    positions: { worker: { role: 'Agent', tools: { allow: ['custom_tool'] } } },
+  };
+}
 const assetStringify = value => JSON.stringify(value, null, 2);
 const assetExact = card => ({ id: card.id, revision: card.revision, hash: card.hash });
 const assetObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -13,8 +19,8 @@ const assetButton = (label, onClick, disabled = false) => h('button', { type: 'b
  * Drafts are created by the Coordinator/Supervisor or programmatic seed/ops;
  * this component never creates, edits or derives a draft.
  */
-export function AssetWorkspace({ rootId, request, onError }) {
-  const [kind, setKind] = useState('modules');
+export function AssetWorkspace({ rootId, request, onError, toolsOnly = false }) {
+  const [kind, setKind] = useState(toolsOnly ? 'tools' : 'modules');
   const [query, setQuery] = useState('');
   const [listing, setListing] = useState(null);
   const [selected, setSelected] = useState(null);
@@ -38,10 +44,10 @@ export function AssetWorkspace({ rootId, request, onError }) {
     } catch (err) { fail(err); }
     finally { setBusy(false); }
   };
-  useEffect(() => { browse(); loadDrafts().catch(fail); }, [rootId]);
+  useEffect(() => { browse(); if (!toolsOnly) loadDrafts().catch(fail); }, [rootId]);
   const select = async (card, offset = 0) => {
     const ref = assetExact(card);
-    setBusy(true); setError(''); setSelected(ref);
+    setBusy(true); setError(''); setSelected(ref); setDetail(null);
     try {
       const result = await request(`/asset?${new URLSearchParams({ rootId, kind, ...ref, offset: String(offset), limit: '4000' })}`);
       setDetail(result);
@@ -85,7 +91,7 @@ export function AssetWorkspace({ rootId, request, onError }) {
     try {
       await request('/asset-quarantine', { rootId, kind, id: selected.id, revision: selected.revision, hash: selected.hash, reason });
       setSelected(null); setDetail(null); setVersions(null);
-      await loadDrafts();
+      if (!toolsOnly) await loadDrafts();
       await browse();
     } catch (err) { fail(err); }
     finally { setBusy(false); }
@@ -106,22 +112,22 @@ export function AssetWorkspace({ rootId, request, onError }) {
   const entries = listing?.entries ?? listing?.cards ?? [];
   const page = detail?.page;
   return h('section', { className: 'sa-card sa-asset-workspace', 'aria-label': '资产工作区' },
-    h('h2', { className: 'sa-card-title' }, '资产工作区 · 只读目录与人工批准'),
-    h('p', { className: 'sa-muted' }, '草稿由 Coordinator/Supervisor 或程序产生；人类只批准/拒绝。这里不创建、不编辑、不执行资产。'),
+    toolsOnly ? null : h('h2', { className: 'sa-card-title' }, '资产工作区 · 只读目录与人工批准'),
+    toolsOnly ? null : h('p', { className: 'sa-muted' }, '草稿由 Coordinator/Supervisor 或程序产生；人类只批准/拒绝。这里不创建、不编辑、不执行资产。'),
     h('div', { className: 'sa-workbench-toolbar' },
-      h('select', { 'aria-label': '资产类型', value: kind, disabled: busy, onChange: event => browse(event.target.value, '') }, ...ASSET_KINDS.map(value => h('option', { key: value, value }, saAssetKindLabel(value)))),
+      toolsOnly ? h('strong', null, '独立工具包') : h('select', { 'aria-label': '资产类型', value: kind, disabled: busy, onChange: event => browse(event.target.value, '') }, ...ASSET_KINDS.map(value => h('option', { key: value, value }, saAssetKindLabel(value)))),
       h('input', { type: 'search', 'aria-label': '搜索资产', value: query, onChange: event => setQuery(event.target.value), placeholder: '按标题、id 或标签搜索' }),
       assetButton('搜索', () => browse(), busy || !rootId)),
     error ? h('p', { className: 'sa-alert sa-alert-error', role: 'alert' }, error) : null,
     listing && listing.coverage?.complete !== true ? h('p', { className: 'sa-alert', role: 'status' }, '目录覆盖不完整，未列出的条目不一定不存在。') : null,
     ...(listing?.errors ?? []).map((item, index) => h('p', { key: index, className: 'sa-muted' }, item.message ?? assetStringify(item))),
-    h('div', { style: { display: 'grid', gridTemplateColumns: 'minmax(0,1.1fr) minmax(0,1.4fr) minmax(0,1fr)', gap: '14px', alignItems: 'start' } },
+    h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(min(100%, 310px),1fr))', gap: '14px', alignItems: 'start' } },
       h('section', { className: 'sa-card', 'aria-label': '资产目录' },
         h('h3', { className: 'sa-card-sub' }, `目录 · ${entries.length}`),
         entries.length ? null : h('div', { className: 'sa-empty' }, '没有匹配的资产。'),
         ...entries.map(card => h('div', { className: 'sa-row', key: `${card.id}@${card.revision}:${card.hash}` },
           h('div', { className: 'sa-row-main' },
-            h('div', { className: 'sa-row-title' }, card.title ?? card.id),
+            h('div', { className: 'sa-row-title' }, card.title ?? card.id, card.scope === 'global' ? ' · 全局（只读）' : ' · 工作区'),
             h('div', { className: 'sa-row-meta' }, `${card.id}@${card.revision} · ${card.hash}`),
             (card.tags ?? []).length ? h('div', { className: 'sa-row-meta' }, `标签：${card.tags.join('、')}`) : null),
           h('div', { className: 'sa-card-right' }, assetButton('查看', () => select(card), busy), assetButton('版本', () => loadVersions(card), busy))))) ,
@@ -129,7 +135,11 @@ export function AssetWorkspace({ rootId, request, onError }) {
         h('h3', { className: 'sa-card-sub' }, '精确版本'),
         selected ? h('div', null,
           h('p', { className: 'sa-muted' }, `${selected.id}@${selected.revision} · ${selected.hash}`),
-          h('div', { className: 'sa-top-actions' }, assetButton('删除此版本（移入回收区）', quarantineSelected, busy))) : h('div', { className: 'sa-empty' }, '从左侧选择一个资产。'),
+          kind === 'tools' && page ? h('details', null,
+            h('summary', null, '模块引用示例 · 锁定此版本'),
+            h('p', { className: 'sa-muted' }, '将以下片段合并到模块定义；将 worker 替换为目标岗位，保持两处别名一致。仅引用已审查的可信程序。'),
+            h('pre', { className: 'sa-code' }, assetStringify(packageToolExample(selected)))) : null,
+          detail?.scope === 'global' ? h('p', null, '全局资料库只读') : h('div', { className: 'sa-top-actions' }, assetButton('删除此版本（移入回收区）', quarantineSelected, busy || !detail))) : h('div', { className: 'sa-empty' }, '从左侧选择一个资产。'),
         page ? h('div', null, h('pre', { className: 'sa-code', style: { maxHeight: '40vh' } }, page.content),
           h('div', { className: 'sa-pager' }, assetButton('上一页', () => select(selected, Math.max(0, page.offset - 4000)), busy || page.offset === 0),
             h('span', { className: 'sa-muted' }, `${page.offset} / ${page.total} 字符`), assetButton('下一页', () => select(selected, page.nextOffset), busy || page.nextOffset === null))) : null,
@@ -137,7 +147,7 @@ export function AssetWorkspace({ rootId, request, onError }) {
           ...(versions.versions ?? []).map(version => assetButton(`${version.id}@${version.revision}`, () => select(version), busy)),
           ...(versions.errors ?? []).map((item, index) => h('p', { key: index, className: 'sa-muted' }, item.message ?? assetStringify(item)))) : null,
         selected ? h(DependencyView, { rootId, request, kind, reference: selected, onError: fail, onSelect: (nextKind, ref) => { if (nextKind === kind) select(ref); } }) : null),
-      h('section', { className: 'sa-card', 'aria-label': '待批准草稿' },
+      toolsOnly ? null : h('section', { className: 'sa-card', 'aria-label': '待批准草稿' },
         h('h3', { className: 'sa-card-sub' }, `待批准草稿 · ${drafts.length}`),
         drafts.length ? null : h('div', { className: 'sa-empty' }, '没有待批准的草稿。'),
         ...drafts.map(draft => h('div', { className: 'sa-row', key: draft.id },

@@ -9,6 +9,8 @@
  *   `policy-approval`, never as a Reviewer signature.
  */
 
+import { defaultToolRegistry } from '../core/tool-registry.js';
+
 export const REVIEW_STAGE = Object.freeze({ pre: 'pre', post: 'post' });
 
 /** Operations whose review gates execution, not the returned result. */
@@ -107,8 +109,8 @@ export function policyApprovalFor(context) {
   return REVIEW_POLICIES.find(policy => policy.applies(context)) ?? null;
 }
 
-export const READ_ONLY_NATIVE_TOOLS = Object.freeze(['read', 'glob', 'grep']);
+export const READ_ONLY_NATIVE_TOOLS = Object.freeze(defaultToolRegistry.names.filter(name => defaultToolRegistry.isReadOnly(name)));
 
-export function isReadOnlyToolSet(tools = []) {
-  return tools.length > 0 && tools.every(name => READ_ONLY_NATIVE_TOOLS.includes(name));
+export function isReadOnlyToolSet(tools = [], registry = defaultToolRegistry) {
+  return tools.length > 0 && tools.every(name => registry.isReadOnly(name));
 }

@@ -1,10 +1,10 @@
 import { h, useEffect, useRef, useState } from './react.js';
 import { saAssetKindLabel } from './zh-cn.js';
 
-const dependencyKinds = ['modules', 'skills', 'documents'];
+const dependencyKinds = ['modules', 'skills', 'documents', 'tools'];
 const dependencyText = value => typeof value === 'string' ? value : value == null ? '' : JSON.stringify(value);
 const dependencyStatusLabels = { resolved: '已解析', error: '解析失败' };
-const dependencyRelationLabels = { extends: '继承', module: '子模块引用', agent: '代理引用', skills: '技能引用', documents: '文档引用' };
+const dependencyRelationLabels = { extends: '继承', module: '子模块引用', agent: '代理引用', skills: '技能引用', documents: '文档引用', tools: '工具包引用' };
 const dependencyIssueLabels = {
   'Exact dependency package was not found.': '未找到精确版本的依赖包。',
   'Exact dependency package failed integrity verification.': '精确版本的依赖包未通过完整性校验。',

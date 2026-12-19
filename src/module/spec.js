@@ -161,10 +161,23 @@ function inheritedModule(value) {
   if (own(value, 'limits')) { limits(value.limits); result.limits = value.limits; }
   if (own(value, 'tools')) {
     assert(object(value.tools), 'tools must be an object');
-    for (const [name, tool] of Object.entries(value.tools)) { validatePortName(name, 'tool name'); assert(object(tool), `tools.${name} must be an object`); }
-    result.tools = value.tools;
+    result.tools = normalizeModuleTools(value.tools);
   }
   return result;
+}
+
+function normalizeModuleTools(tools) {
+  for (const [name, declaration] of Object.entries(tools)) {
+    validatePortName(name, 'tool name');
+    assert(object(declaration), `tools.${name} must be a data-only declaration object`);
+    if (declaration.source === 'library' || own(declaration, 'ref')) {
+      checkKeys(declaration, ['source', 'ref'], `tools.${name}`);
+      assert(declaration.source === 'library', `Unknown source at tools.${name}`);
+      assert(/^[A-Za-z_][A-Za-z0-9_-]{0,35}$/.test(name), 'Invalid package tool name');
+      declaration.ref = normalizeExactRef(declaration.ref, `tools.${name}.ref`);
+    }
+  }
+  return tools;
 }
 
 /** Definition normalization is intentionally independent of libraries and runtime. */
@@ -218,11 +231,7 @@ export function normalizeModuleSpec(input) {
   });
   result.limits = limits(value.limits);
   assert(object(value.tools ?? {}), 'tools must be an object of data-only implementation declarations');
-  result.tools = value.tools ?? {};
-  for (const [name, declaration] of Object.entries(result.tools)) {
-    validatePortName(name, 'tool name');
-    assert(object(declaration), `tools.${name} must be a data-only declaration object`);
-  }
+  result.tools = normalizeModuleTools(value.tools ?? {});
   return result;
 }
 
