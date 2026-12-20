@@ -8,6 +8,17 @@ import { MODULE_ROLE_PROMPTS } from '../../src/module/role-contracts.js';
 
 const exact = entry => ({ id: entry.id, revision: entry.revision, hash: entry.hash });
 
+test('merge handoffs preserve source semantics through execution, acceptance and post review', () => {
+  const { Agent, Supervisor, Reviewer } = MODULE_ROLE_PROMPTS;
+  assert.match(Agent, /去重键.*指定顺序.*原分类.*所有来源的证据定位/);
+  assert.match(Agent, /除非规则明确要求，跨来源重复只是合并依据，不是新分类/);
+  assert.match(Agent, /不得自创判定条件/);
+  assert.match(Supervisor, /分类、去重键和排序规则传给执行者/);
+  assert.match(Supervisor, /验收；合并结果须逐项核对原分类、排序和所有来源证据/);
+  assert.match(Reviewer, /post 审核合并去重.*任务指定规则.*来源结果/);
+  assert.match(Reviewer, /即使总数正确.*改类.*错序或漏证.*evidence-contradiction 拒绝/);
+});
+
 function reportModule(id) {
   const module = createSupervisedModuleSpec({ id });
   module.interface.outputs = { result: { type: 'object', required: true } };

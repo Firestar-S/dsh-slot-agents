@@ -26,6 +26,19 @@ test('ceiling is a hard boundary: 49% admits, 50% refuses', async () => {
   await assert.rejects(high.runtime.assertRoutingAdmitted(high.root, []), /ceiling 50%/);
 });
 
+test('archiving does not bypass pressure, and the same request is admitted when Host usage falls', async () => {
+  const { runtime, root } = routingRoot({ percent: 50 });
+  const request = ['new-task'];
+  await assert.rejects(runtime.assertRoutingAdmitted(root, request), /ceiling 50%/);
+  await assert.rejects(runtime.assertRoutingAdmitted(root, ['active-task', ...request]), /ceiling 50%/);
+  const plan = root.context.plan({}, 'active-task', []);
+  root.context.apply({}, plan, [], { turn: 2, step: 1 });
+  assert.deepEqual(root.context.active(), []);
+  await assert.rejects(runtime.assertRoutingAdmitted(root, ['active-task']), /ceiling 50%/);
+  runtime.adapter.contextUsage = async () => ({ usedTokens: 49000, contextWindow: 100000, percent: 49 });
+  assert.equal((await runtime.assertRoutingAdmitted(root, request)).percent, 49);
+});
+
 test('unmeasurable Host usage is reported as unknown rather than silently admitted', async () => {
   const { runtime, root } = routingRoot({ percent: 0 });
   runtime.adapter.contextUsage = async () => null;

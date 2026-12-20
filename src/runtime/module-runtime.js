@@ -86,6 +86,8 @@ export class ModuleRuntime {
     });
     this.reviews = new ReviewService({
       member: id => this.members.get(id),
+      instanceSessions: (...args) => this.instanceSessions(...args),
+      nativeToolScope: (...args) => this.nativeToolScope(...args),
       roleMember: (...args) => this.roleMember(...args),
       enqueue: (...args) => this.enqueue(...args),
       settleApproved: (...args) => this.settleApproved(...args),
@@ -1674,8 +1676,25 @@ export class ModuleRuntime {
       for (const operation of [...this.operations]) await operation;
       for (const queue of this.queues.values()) await queue.catch(() => {});
       this.closed = true; this.stopEvents?.(); this.stopContextResets?.(); this.stopSecretarySteps?.();
-      for (const member of this.members.values()) await member.row?.dispose?.();
-      for (const root of this.roots.values()) { await root.coordinator.row?.dispose?.(); await root.store.close(); }
+      // Host shutdown is time-bounded. An unrelated slow or quarantined seat
+      // must not strand every idle root's writer lock. Never close a root until
+      // all of its own seats and coordinator have successfully drained.
+      const groups = new Map([...this.roots.keys()].map(id => [id, []]));
+      const unassigned = [];
+      for (const member of this.members.values()) (groups.get(member.rootId) ?? unassigned).push(member);
+      const drain = async jobs => {
+        const failures = (await Promise.allSettled(jobs)).filter(r => r.status === 'rejected').map(r => r.reason);
+        if (failures.length === 1) throw failures[0];
+        if (failures.length) throw new AggregateError(failures, 'Module runtime cleanup failed');
+      };
+      const closeSeats = seats => drain(seats.map(async member => member.row?.dispose?.()));
+      // If ownership is unknown, retain the conservative global barrier.
+      if (unassigned.length) await closeSeats(unassigned);
+      await drain([...this.roots].map(async ([id, root]) => {
+        await closeSeats(groups.get(id));
+        await root.coordinator.row?.dispose?.();
+        await root.store.close();
+      }));
       this.members.clear(); this.roots.clear(); await this.adapter.dispose();
     })();
     return this.disposal;

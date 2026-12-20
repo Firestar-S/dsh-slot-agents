@@ -45,6 +45,35 @@ test('Reviewer receives a seat-owned package contract instead of treating it as 
   assert.deepEqual(contracts.filter(tool => tool.kind !== 'package').map(tool => tool.name), ['glob']);
 });
 
+test('child review projects entry tools, honors readOnly and distinguishes supervised delegation', async () => {
+  const { runtime, root, module, packageTool } = fixture();
+  const child = { id: 'child', instanceId: 'target', readOnly: false };
+  const target = { id: 'target', module: { ...module, entry: 'leaf', positions: { ...module.positions,
+    leaf: { role: 'Agent', tools: { allow: ['glob', 'read', 'write'], deny: ['glob'] } } } } };
+  root.registry.callRecord = id => id === child.id ? child : { id: 'parent' };
+  root.registry.instance = () => target;
+  runtime.instanceSessions = () => [{ instanceId: target.id, position: 'leaf', role: 'Agent', packageTools: [packageTool] }];
+  const task = { id: 'proposal', definition: { context: { inputs: {} } } };
+  let inputs;
+  runtime.enqueue = (_root, _reviewer, _assignment, value) => { inputs = value.inputs; };
+  const review = () => runtime.requestReview(root, { id: 'owner' }, task,
+    { operation: 'call', callId: 'parent', targetCallId: child.id }, {});
+  await review();
+  assert.deepEqual(inputs.definition.context.executionTools, ['read', 'write', packageTool.name]);
+  assert.deepEqual(inputs.executionToolContracts.map(t => t.name), ['read', 'write', packageTool.name]);
+  assert.equal(inputs.executionToolContracts.at(-1).kind, 'package');
+  assert.equal(task.definition.context.executionTools, undefined);
+  child.readOnly = true;
+  await review();
+  assert.deepEqual(inputs.definition.context.executionTools, ['read']);
+  assert.deepEqual(inputs.executionToolContracts.map(t => t.name), ['read']);
+  target.module.entry = 'supervisor';
+  await review();
+  assert.equal(inputs.childCallScope.role, 'Supervisor');
+  assert.match(inputs.childCallScope.note, /delegates/);
+  assert.equal(inputs.definition.context.executionTools, undefined);
+});
+
 test('Supervisor sees Host glob semantics only on Agent positions and only for allowed native tools', async () => {
   const { runtime, root, module, glob } = fixture();
   const projected = await runtime.projectInputs(root, module, 'supervisor', {});

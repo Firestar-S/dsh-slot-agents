@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { HostAdapter } from '../../src/runtime/host-adapter.js';
 import { ModuleRuntime } from '../../src/runtime/module-runtime.js';
+import { acquireRootWriterLock } from '../../src/store/writer-lock.js';
+import { tempWorkspace } from '../support/temp.js';
 
 test('runtime-owned default adapter registers no independent plugin disposal effect', async () => {
   const effects = [];
@@ -55,4 +57,29 @@ test('failed runtime disposal is memoized rather than closing resources again', 
   assert.equal(runtime.dispose(), first);
   await assert.rejects(runtime.dispose(), error => error === failure);
   assert.equal(closes, 1);
+});
+
+test('shutdown releases an independent idle root while another seat drains; a failed drain retains its lock', async t => {
+  const runtime = new ModuleRuntime({}, { adapter: { async dispose() {} } });
+  const blocked = Promise.withResolvers(), idleClosed = Promise.withResolvers();
+  const dirs = {};
+  for (const id of ['blocked', 'idle']) {
+    const dir = dirs[id] = await tempWorkspace('slot-shutdown-');
+    const lock = await acquireRootWriterLock(dir);
+    t.after(() => lock.release());
+    runtime.roots.set(id, { coordinator: {}, store: { close() {
+      lock.release();
+      if (id === 'idle') idleClosed.resolve();
+    } } });
+  }
+  runtime.members.set('worker', { rootId: 'blocked', row: { dispose: () => blocked.promise } });
+  const shutdown = runtime.dispose();
+  await idleClosed.promise;
+  const reopened = await acquireRootWriterLock(dirs.idle);
+  t.after(() => reopened.release());
+  await assert.rejects(acquireRootWriterLock(dirs.blocked), { code: 'SLOT_STORE_LOCKED' });
+  blocked.reject(new Error('uncertain seat'));
+  await assert.rejects(shutdown, /uncertain seat/);
+  await assert.rejects(acquireRootWriterLock(dirs.blocked), { code: 'SLOT_STORE_LOCKED' });
+  reopened.assertOwned();
 });

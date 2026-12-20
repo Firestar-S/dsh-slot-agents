@@ -79,20 +79,39 @@ export class ReviewService {
     const original = { objective: call.objective, constraints: call.constraints, acceptance: call.acceptanceCriteria, outputContract: call.outputContract };
     const extra = { ...payload };
     if (extra.provisioning) extra.provisioning = redact(extra.provisioning);
+    const definition = redact(task.definition);
+    let target = instance;
+    let entrySeat;
+    if (assignment.operation === 'call') {
+      const child = root.registry.callRecord(assignment.targetCallId);
+      target = root.registry.instance(child.instanceId);
+      const position = target.module.entry;
+      const role = target.module.positions[position].role;
+      extra.childCallScope = { position, role, readOnly: child.readOnly === true };
+      if (role === ROLE.Agent) {
+        entrySeat = this.ports.instanceSessions(root, target.id).find(seat => seat.role === role && seat.position === position);
+        if (!entrySeat) throw new Error('Child entry Agent unavailable for review');
+        // Project the effective ceiling without mutating the signed call or granting tools.
+        definition.context.executionTools = [...this.ports.nativeToolScope(root, entrySeat, child),
+          ...(child.readOnly ? [] : (entrySeat.packageTools ?? []).map(tool => tool.name))];
+      } else {
+        extra.childCallScope.note = 'Supervisor delegates to its own team. This is not an Agent work order. Agent tools are checked in subsequent work reviews; empty direct contracts do not imply a text-only team.';
+      }
+    }
     const divergence = this.currentDivergence(call);
-    const reviewInputs = { original, definition: redact(task.definition), subject: { taskId: task.id, ...token(task) }, ...extra,
+    const reviewInputs = { original, definition, subject: { taskId: task.id, ...token(task) }, ...extra,
       ...(assignment.operation === 'instantiate' ? { instantiateScope: {
         moduleRef: task.definition.context?.moduleRef ?? null,
         note: 'Instantiate review covers the exact module reference, bindings, composition and depth/seat limits only. The child objective/constraints/acceptance are carried by the call that invokes the instance; their absence on the instance definition is not objective-drift or constraint-violation.',
       } } : {}),
       stage: stageOf(assignment.operation),
-      inputsSummary: this.inputsSummary(root, task, instance),
+      inputsSummary: this.inputsSummary(root, task, target),
       progressLedger: this.progressLedger(root, call),
       ...(divergence ? { divergence } : {}),
       executionToolContracts: (() => {
-        const executionTools = task.definition.context?.executionTools ?? [];
+        const executionTools = definition.context.executionTools ?? [];
         const workerId = assignment.workerId ?? assignment.targetAgentId;
-        const seat = workerId ? this.ports.member(workerId) : null;
+        const seat = entrySeat ?? (workerId ? this.ports.member(workerId) : null);
         const packageContracts = (seat?.packageTools ?? [])
           .filter(tool => executionTools.includes(tool.name))
           .map(tool => ({ kind: 'package', name: tool.name, description: tool.description ?? '', parameters: tool.parameters ?? tool.schema ?? null }));
