@@ -7,7 +7,7 @@ import { defaultToolRegistry } from '../core/tool-registry.js';
 import { isReadOnlyToolSet } from '../module/review-policy.js';
 import { assignmentOperation } from './assignment-types.js';
 import { workAssignments, assignmentForTask, openWorkAssignment } from './assignments.js';
-import { businessOutputs } from './model-projection.js';
+import { businessOutputs, sourceInventory } from './model-projection.js';
 
 const token = task => ({ revision: task.revision, hash: task.hash });
 // A work order is delivered verbatim (`steps` + `data`). Warn when it grows
@@ -120,7 +120,8 @@ export class WorkPlanner {
     const { childCallIds: _ignoredChildCallIds, replacingTaskId: _ignoredReplacingTaskId, ...inputFields } = input;
     const data = workOrderData(inputFields);
     if (refIds.length) data.childResults = this.ports.childResultRefs(root, call, refIds);
-    const orderBytes = Buffer.byteLength(JSON.stringify({ steps: input.steps, data }), 'utf8');
+    const inventory = refIds.length ? sourceInventory(data.childResults) : {};
+    const orderBytes = Buffer.byteLength(JSON.stringify({ steps: input.steps, data, ...inventory }), 'utf8');
     if (orderBytes > WORK_ORDER_LIMIT) {
       throw new Error(`work order is ${orderBytes} bytes (limit ${WORK_ORDER_LIMIT}); split the work into smaller assignments or keep bulky evidence out of steps/data`);
     }
@@ -148,7 +149,7 @@ export class WorkPlanner {
       throw new Error('This Agent position has no file tools; the work order must be a text-only deliverable. Remove read/glob/grep/bash/write/edit instructions or target a seat that declares them.');
     }
     const work = await this.ports.task(root, member.id, ROLE.Agent, input.objective ?? call.objective, {
-      operation: 'execute', instanceId: instance.id, callId: call.id, position, steps: input.steps, data,
+      operation: 'execute', instanceId: instance.id, callId: call.id, position, steps: input.steps, data, ...inventory,
       scope: args.scope ?? 'final', subgoal: args.subgoal ?? '',
       executionTools, inputs: call.inputs, contractHash: call.contractHash,
     }, { constraints: input.constraints ?? call.constraints, acceptance: input.acceptance ?? call.acceptanceCriteria });

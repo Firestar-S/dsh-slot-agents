@@ -5,8 +5,19 @@ import { join } from 'node:path';
 import { conversation } from '../support/conversation.js';
 import { createSupervisedModuleSpec } from '../../src/module/spec.js';
 import { MODULE_ROLE_PROMPTS } from '../../src/module/role-contracts.js';
+import { sourceInventory } from '../../src/runtime/model-projection.js';
 
 const exact = entry => ({ id: entry.id, revision: entry.revision, hash: entry.hash });
+
+test('merge inventory counts only accepted lists without guessing cross-source identity or copying rows', () => {
+  const a = { callId: 'a', status: 'succeeded', acceptance: 'accepted', outputs: { rows: ['private', 'other'], note: 'text' } };
+  const b = { ...a, callId: 'b', outputs: { rows: ['private'] } };
+  assert.deepEqual(sourceInventory([a, { ...b, acceptance: 'pending' }]), {});
+  assert.deepEqual(sourceInventory([a, { ...b, status: 'failed' }]), {});
+  const inventory = sourceInventory([a, b]).sourceInventory;
+  assert.deepEqual(inventory.lists, [{ callId: 'a', port: 'rows', length: 2 }, { callId: 'b', port: 'rows', length: 1 }]);
+  assert.doesNotMatch(JSON.stringify(inventory), /private/);
+});
 
 test('merge handoffs preserve source semantics through execution, acceptance and post review', () => {
   const { Agent, Supervisor, Reviewer } = MODULE_ROLE_PROMPTS;

@@ -6,6 +6,19 @@ import { latestWorkAssignment } from './assignments.js';
 const CLERK_RESULT_RELAY_LIMIT = 6000;
 
 /** Model-facing views. Signed state and dashboard diagnostics remain complete. */
+export function sourceInventory(results) {
+  if (!Array.isArray(results) || results.length < 2) return {};
+  const lists = [];
+  for (const child of results) {
+    if (child?.status !== 'succeeded' || child.acceptance !== 'accepted') continue;
+    for (const [port, value] of Object.entries(child.outputs ?? {})) {
+      if (Array.isArray(value)) lists.push({ callId: child.callId, port, length: value.length });
+    }
+  }
+  if (new Set(lists.map(list => list.callId)).size < 2) return {};
+  return { sourceInventory: { lists, instruction: '若任务要求合并去重，先从来源规则确认去重键，不使用清单猜测。逐条列出键→来源索引映射；除非业务规则另有要求，相同键保留原类别和全部来源，仅计一次，不为重复另增类别。独立重数最终列表，纯去重时核对输出条数=输入条数−合并掉的额外副本数，且互斥完备分类小计之和等于总数。与上轮数字有冲突时明确纠正，不照抄。' } };
+}
+
 export function businessOutputs(outputs = {}) {
   return Object.fromEntries(Object.entries(outputs).map(([name, binding]) => [name,
     binding?.kind === 'inline' ? clone(binding.value) : clone(binding)]));

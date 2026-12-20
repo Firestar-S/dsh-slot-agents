@@ -138,6 +138,7 @@ export async function dispatchWork(runtime, root, call, work, worker) {
     objective: work.definition.objective,
     ...(Array.isArray(context.steps) ? { steps: clone(context.steps) } : {}),
     ...(data ? { data } : {}),
+    ...(context.sourceInventory ? { sourceInventory: clone(context.sourceInventory) } : {}),
     inputs: { ...(worker.inputProjection?.inputs ?? {}), projected: worker.inputProjection?.context ?? [], skillInstructions: worker.skillContext ?? [] },
     constraints: work.definition.constraints, acceptance: work.definition.acceptance,
     outputContract: clone(position.outputs),

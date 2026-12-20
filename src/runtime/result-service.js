@@ -6,7 +6,7 @@ import { normalizeInteractionPayload } from '../module/interaction.js';
 import { normalizeOutputs } from '../module/ports.js';
 import { workAssignments, assignmentForTask, unsettledWorkAssignments } from './assignments.js';
 import { ModuleInstances } from './module-instances.js';
-import { businessOutputs } from './model-projection.js';
+import { businessOutputs, sourceInventory } from './model-projection.js';
 
 const token = task => ({ revision: task.revision, hash: task.hash });
 // Reports and executor results have a second, semantic ceiling: a small typed
@@ -269,6 +269,7 @@ export class ResultService {
       summary: reportArgs.summary ?? '', deviations: clone(reportArgs.deviations ?? []),
       referencePolicy: 'outputs may be a short summary. Settled work results (workResults), direct child-call results (childCallResults), and a reportPath artifact are valid delivery sources; do not require the same content to be duplicated in outputs.',
       ...(attachments.length ? { childCallResults: clone(attachments) } : {}),
+      ...sourceInventory(attachments),
       ...(workResults.length ? { workResults: clone(workResults) } : {}),
       ...(reportPath ? { reportPath } : {}),
     }, { constraints: call.constraints, acceptance: call.acceptanceCriteria });
