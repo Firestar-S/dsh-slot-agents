@@ -16,10 +16,10 @@
 
 ```sh
 # 从 npm 安装
-dsh plugin --profile demo add dsh-slot-agents@0.7.0
+dsh plugin --profile demo add dsh-slot-agents@0.7.1
 
 # 拿到本地安装包后，在下载目录执行
-dsh plugin --profile demo add ./dsh-slot-agents-0.7.0.tgz
+dsh plugin --profile demo add ./dsh-slot-agents-0.7.1.tgz
 
 # 开发试用：替换为本机源码目录的绝对路径
 dsh plugin --profile demo add /absolute/path/to/dsh-slot-agents
