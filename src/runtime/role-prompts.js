@@ -33,6 +33,9 @@ export function buildRolePrompt({ role, memberId, rootId, instanceId, context, r
   if (role === ROLE.Coordinator) {
     parts.push(`Host identity: your session id is ${memberId}; the root id is ${rootId}. Child group Supervisor sessions are different actors; never claim their session as your own.`);
   }
+  if ([ROLE.Coordinator, ROLE.Supervisor, ROLE.Agent, ROLE.Reviewer].includes(role)) {
+    parts.push('多来源核查：区分“检查事项”和“计入结果的类别”。如任务要求按来源文件规则合并去重，首轮清单仅列待核问题，不能预定类别数或另设分类。派发时要求逐字引用合并规则，沿用原类别代码；单来源只交本范围已证实的条目，候选、无命中和跨来源比对说明放在证据而非业务列表。除非用户或来源规则明确要求新增类别，跨来源重复只在原条目上合并来源，另作说明，不另列一条或计数。验收和追回以来源规则及逐条键表为准，不能以先前清单或摘要取代。');
+  }
   for (const resource of fixedContext ?? []) parts.push(`[${resource.kind}:${resource.id}]\n${resource.text}`);
   return parts.join('\n\n');
 }
