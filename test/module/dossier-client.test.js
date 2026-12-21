@@ -9,7 +9,7 @@ import { saStatusLabel, saRoleLabel, saDeliveryPurposeLabel } from '../../src/da
 import { workbenchRequestTypeLabel } from '../../src/dashboard/workbench.js';
 import { readTaskDossier } from '../../src/dashboard/dossier-service.js';
 
-const source = (await readFile(new URL('../../src/dashboard/dossier.js', import.meta.url), 'utf8')).replace(/^import .*;\n/gm, '').replace(/^export /gm, '');
+const source = (await readFile(new URL('../../src/dashboard/dossier.js', import.meta.url), 'utf8')).replace(/\r\n?/g, '\n').replace(/^import .*;\n/gm, '').replace(/^export /gm, '');
 const nodes = tree => !tree || typeof tree !== 'object' ? [] : Array.isArray(tree) ? tree.flatMap(nodes) : [tree, ...nodes(tree.props?.children)];
 function harness(request = async () => fixture(), globals = {}) {
   const state = [], refs = [], effects = [], pending = [], requests = [];

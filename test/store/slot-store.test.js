@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SlotStore, SlotStoreError, SlotStoreIntegrityError, SlotStoreNotInitializedError } from '../../src/store/slot-store.js';
 import { hmac, canonical } from '../../src/store/canonical.js';
+import { directoryLinkType } from '../support/platform-fs.js';
 
 const KEY = 'slot-agents-test-key-0123456789abcdef';
 
@@ -96,7 +97,7 @@ async function allFiles(dir) {
   for (const entry of await readdir(dir, { withFileTypes: true })) {
     const path = join(dir, entry.name);
     if (entry.isDirectory()) out.push(...await allFiles(path));
-    else out.push(path);
+    else out.push(path.replaceAll('\\', '/'));
   }
   return out;
 }
@@ -258,7 +259,7 @@ test('ids that are not path-safe round-trip without escaping the store directory
   const id = '../escape/带空格';
   await store.transaction((tx) => tx.put('task', id, { ok: true }));
   assert.deepEqual(await store.active('task', id), { ok: true });
-  const root = join(ws, 'library');
+  const root = join(ws, 'library').replaceAll('\\', '/');
   const files = await allFiles(root);
   assert.ok(files.every((path) => path.startsWith(root + '/')), 'all files stay inside the store');
   store.close();
@@ -340,7 +341,7 @@ test('workspace symlink aliases cannot acquire another owner', async (t) => {
   const anchor = new MemoryAnchor();
   const store = await initialize(ws, anchor);
   const alias = join(aliases, 'alias');
-  await symlink(ws, alias, 'dir');
+  await symlink(ws, alias, directoryLinkType);
   await assert.rejects(open(alias, anchor), { code: 'SLOT_STORE_LOCKED' });
   store.close();
   const reopened = await open(alias, anchor);

@@ -156,7 +156,7 @@ function clientFixture(initial = [], fetch = async () => ({ ok: true, json: asyn
     useState(value) { const index = cursor++; if (!(index in state)) state[index] = value; return [state[index], next => { state[index] = next; }]; },
     useEffect(fn) { effects.push(fn); }, URLSearchParams, AbortController, setTimeout, clearTimeout, AssetWorkspace, TaskDossier, TaskDetail, TASK_DETAIL_STYLE, CALL_TERMINAL, createRequest, createScopedRequest, isPresenceRetryable, RawDetail, TaskBoard, InstancePanel, CallPanel, DASHBOARD_STYLE, ...workbench, ...workbenchModel, ...dashboardLabels, ...overview,
     fetch: async (...args) => { requests.push(args); return fetch(...args); }, ...globals });
-  vm.runInContext(source.replace(/^import .*;\n/gm, '').replace(/^export /gm, '') + '\nthis.ModuleView=ModuleView;this.RootPresence=RootPresence;', context);
+  vm.runInContext(source.replace(/\r\n?/g, '\n').replace(/^import .*;\n/gm, '').replace(/^export /gm, '') + '\nthis.ModuleView=ModuleView;this.RootPresence=RootPresence;', context);
   return { state, effects, requests, context, render(root = 'root') { cursor = 0; return context.ModuleView({ sessionId: root }); } };
 }
 function nodes(tree) { return tree && typeof tree === 'object' ? Array.isArray(tree) ? tree.flatMap(nodes) : [tree, ...nodes(tree.props?.children)] : []; }

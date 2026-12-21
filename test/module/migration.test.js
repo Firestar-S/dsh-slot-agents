@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { migrateModules } from '../../scripts/migrate-modules.mjs';
 import { AssetLibrary } from '../../src/module/assets.js';
 import { sha256 } from '../../src/store/canonical.js';
+import { directoryLinkType } from '../support/platform-fs.js';
 
 const flow = (id, extra = {}) => ({ id, title: id, flow: { version: 1, slots: [{ id: 'task', type: 'task', context: 'Task contract' }, { id: 'native', type: 'tool', tools: { allow: ['read'], deny: ['bash'] } }, { id: 'boss', type: 'agent', role: 'Supervisor', context: 'Supervise', loads: ['task'] }, { id: 'review', type: 'agent', role: 'Reviewer', loads: ['task'] }, { id: 'hire', type: 'agent', role: 'Provisioner', loads: [] }, { id: 'worker', type: 'agent', role: 'Agent', loads: ['native'] }], graph: { entry: 'boss', edges: [] }, ...extra } });
 const workspaces = [];
@@ -145,7 +146,7 @@ test('same, overlapping, and symlink-aliased libraries refuse, drafts/task recor
   const { root, source, destination } = await fixture();
   await assert.rejects(migrateModules({ sourceLibrary: source, destinationLibrary: source }), /distinct/);
   await assert.rejects(migrateModules({ sourceLibrary: source, destinationLibrary: join(source, 'native') }), /distinct/);
-  await symlink(source, join(root, 'alias'));
+  await symlink(source, join(root, 'alias'), directoryLinkType);
   await assert.rejects(migrateModules({ sourceLibrary: source, destinationLibrary: join(root, 'alias') }), /distinct/);
   await mkdir(join(source, 'employee/staging/task'), { recursive: true });
   await writeFile(join(source, 'employee/staging/task/draft.json'), 'invalid json');

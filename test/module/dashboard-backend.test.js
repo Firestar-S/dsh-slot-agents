@@ -69,7 +69,7 @@ test('asset quarantine moves an exact revision and records the human deletion', 
   assert.equal(res.status, 200, JSON.stringify(res.body));
   await assert.rejects(h.root.library.get('modules', entry.id, entry.revision), /Unknown|not found/i);
   assert.equal(h.root.record.assetDeletions.at(-1).ref.id, entry.id);
-  assert.match(res.body.result.trashPath, /\.trash\/module\/trash-me\//);
+  assert.match(res.body.result.trashPath.replaceAll('\\', '/'), /\.trash\/module\/trash-me\//);
 });
 
 test('authenticated live root can read nested same-root instance/call but cannot manage nested or read another root', async t => {

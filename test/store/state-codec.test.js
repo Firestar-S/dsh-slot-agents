@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { contentRefs, decodeState, encodeState, isStateEncoded } from '../../src/store/state-codec.js';
 import { encodeSnapshot } from '../../src/store/snapshot-codec.js';
 import { sha256 } from '../../src/store/canonical.js';
+import { canCreateFileSymlinks, directoryLinkType } from '../support/platform-fs.js';
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'slot-codec-'));
@@ -69,10 +70,18 @@ test('rejects corrupt bodies, arbitrary references, dependency jumps and CAS sub
   await assert.rejects(save(state(3)));
 });
 
-test('never follows a redirected content directory or previous revision symlink', async t => {
-  const { path, content, save } = await fixture(t);
+test('never follows a redirected content directory', async t => {
+  const { content, save } = await fixture(t);
+  await symlink(join(content, '..', 'objects'), content, directoryLinkType);
+  await assert.rejects(save(state(1)));
+});
+
+test('never follows a previous revision file symlink', async t => {
+  if (!(await canCreateFileSymlinks())) {
+    t.skip('file symlinks cannot be created without Windows Developer Mode or SeCreateSymbolicLinkPrivilege');
+    return;
+  }
+  const { path, save } = await fixture(t);
   await symlink(path(5), path(1));
   await assert.rejects(save(state(2)));
-  await symlink(join(content, '..', 'objects'), content, 'dir');
-  await assert.rejects(save(state(1)));
 });

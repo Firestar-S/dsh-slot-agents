@@ -8,7 +8,8 @@ import { TaskDetail } from '../../src/dashboard/task-detail.js';
 import { taskArchivable, taskCancelled, taskPaused, taskPhase, TASK_PHASES } from '../../src/dashboard/workbench-model.js';
 
 const source = (await readFile(new URL('../../src/dashboard/task-detail.js', import.meta.url), 'utf8'))
-  .replace(/^import .*;\n/gm, '').replace(/^export /gm, '');
+.replace(/\r\n?/g, '\n')
+.replace(/^import .*;\n/gm, '').replace(/^export /gm, '');
 const nodes = tree => !tree || typeof tree !== 'object' ? [] : Array.isArray(tree) ? tree.flatMap(nodes) : [tree, ...nodes(tree.props?.children)];
 const task = { id: 'task-1', state: 'active', createdAt: 100, callIds: ['call-1'], instanceIds: [] };
 const calls = [{ id: 'call-1', status: 'succeeded', acceptance: 'pending' }];

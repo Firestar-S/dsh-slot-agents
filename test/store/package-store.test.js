@@ -10,6 +10,7 @@ import { PackageStore, PACKAGE_FORMAT, PACKAGE_KINDS, LegacyPackageUnsupportedEr
 import { canonical, sha256 } from '../../src/store/canonical.js';
 import { safeSegment } from '../../src/store/files.js';
 import { acquireRootWriterLock } from '../../src/store/writer-lock.js';
+import { canCreateFileSymlinks, directoryLinkType } from '../support/platform-fs.js';
 
 const rawHash = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const definition = (id = 'sample', extra = {}) => ({ format: 'slot-agents/module', version: 1, id, title: 'Sample', ...extra });
@@ -149,6 +150,10 @@ test('rejects traversal, reserved names, collisions, source objects and file-map
 
 for (const damage of ['definition', 'additional', 'missing', 'extra', 'digest', 'identity', 'self-hash', 'manifest-traversal', 'symlink-file', 'symlink-directory']) {
   test(`all-file integrity and fail-closed latest: ${damage}`, async (t) => {
+    if (damage === 'symlink-file' && !(await canCreateFileSymlinks())) {
+      t.skip('file symlinks cannot be created without Windows Developer Mode or SeCreateSymbolicLinkPrivilege');
+      return;
+    }
     const { workspace, store } = await fixture(t);
     const files = { 'nested/a.txt': 'one', 'nested/b.txt': 'two' };
     const first = await store.put('modules', definition('broken'), { files });
@@ -181,7 +186,7 @@ for (const damage of ['definition', 'additional', 'missing', 'extra', 'digest', 
       await writeFile(join(outside, 'a.txt'), 'one');
       await writeFile(join(outside, 'b.txt'), 'two');
       await rm(source, { recursive: true });
-      await symlink(outside, source);
+      await symlink(outside, source, directoryLinkType);
     }
     await assert.rejects(store.get('modules', 'broken', 2));
     await assert.rejects(store.latest('modules', 'broken'));
@@ -236,16 +241,16 @@ test('rejects symlink roots, ids and revisions without writing outside root', as
   const outside = join(workspace, 'outside');
   await mkdir(outside);
   await mkdir(join(workspace, 'library/module'), { recursive: true });
-  await symlink(outside, join(workspace, 'library/module/linked'));
+  await symlink(outside, join(workspace, 'library/module/linked'), directoryLinkType);
   await assert.rejects(store.put('modules', definition('linked')), /symlinks/);
   await assert.rejects(store.get('modules', 'linked', 1), /symlinks/);
   assert.deepEqual(await readdir(outside), []);
   const native = await store.put('modules', definition('native'));
-  await symlink(native.packageRoot, join(workspace, 'library/module/native/2'));
+  await symlink(native.packageRoot, join(workspace, 'library/module/native/2'), directoryLinkType);
   await assert.rejects(store.get('modules', 'native', 2), /symlinks/);
   await assert.rejects(store.latest('modules', 'native'));
   const linkedRoot = join(workspace, 'linked-root');
-  await symlink(join(workspace, 'library'), linkedRoot);
+  await symlink(join(workspace, 'library'), linkedRoot, directoryLinkType);
   const linked = new PackageStore({ workspace, root: linkedRoot });
   await assert.rejects(linked.put('modules', definition('escape')), /symlinks/);
   const list = await linked.list('modules');

@@ -11,6 +11,7 @@ import { ModuleInstances } from '../../src/runtime/module-instances.js';
 import { createSupervisedModuleSpec } from '../../src/module/spec.js';
 import { sha256 } from '../../src/store/canonical.js';
 import { tempWorkspace } from '../support/temp.js';
+import { canCreateFileSymlinks } from '../support/platform-fs.js';
 
 const secret = 'SENSITIVE-DO-NOT-EXPORT';
 const cli = fileURLToPath(new URL('../../scripts/replay-native.mjs', import.meta.url));
@@ -89,26 +90,46 @@ test('CLI reads only explicit source, summary by default, opt-in JSON and exclus
   assert.equal(JSON.parse(json.stdout).integrity, 'not-verified'); assert.ok(!json.stdout.includes(secret));
   const exported = run(['--state', source, '--out', out]); assert.equal(exported.status, 0, exported.stderr);
   const snapshot = JSON.parse(await readFile(out, 'utf8')); assert.deepEqual(snapshot, JSON.parse(json.stdout));
-  assert.equal((await stat(out)).mode & 0o777, 0o600);
+  // Windows exposes only read-only semantics through stat mode; chmod(0600)
+  // cannot be asserted there. Content equality and exclusive-create behavior
+  // above remain platform-independent.
+  if (process.platform !== 'win32') assert.equal((await stat(out)).mode & 0o777, 0o600);
   assert.equal(hash(await readFile(source)), before);
   const second = run(['--state', source, '--out', out]); assert.equal(second.status, 1); assert.deepEqual(JSON.parse(await readFile(out, 'utf8')), snapshot);
   for (const args of [[], ['--state'], ['--state', source, '--restore'], ['--state', source, '--json', '--json'], ['--discover'], ['--state', source, '--out']]) assert.equal(run(args).status, 1);
   assert.equal(hash(await readFile(source)), before);
 });
 
-test('CLI rejects source aliases before parsing and never truncates via realpath, symlink or hardlink', async t => {
+test('CLI rejects source aliases before parsing and never truncates via realpath or hardlink', async t => {
   const directory = await tempWorkspace('native-replay-alias-');
-  const source = join(directory, 'source.json'), symbolic = join(directory, 'symlink.json'), hard = join(directory, 'hardlink.json');
+  const source = join(directory, 'source.json'), hard = join(directory, 'hardlink.json');
   // Invalid JSON proves identity validation precedes parsing/projection.
   await writeFile(source, '{invalid SENSITIVE-DO-NOT-EXPORT');
-  await symlink(source, symbolic); await link(source, hard);
+  await link(source, hard);
   const before = hash(await readFile(source));
-  for (const output of [source, join(directory, '.', 'source.json'), symbolic, hard]) {
+  for (const output of [source, join(directory, '.', 'source.json'), hard]) {
     const result = run(['--state', source, '--out', output]);
     assert.equal(result.status, 1); assert.match(result.stderr, /--out/); assert.ok(!result.stderr.includes(secret));
     assert.equal(hash(await readFile(source)), before);
   }
-  const viaSymlink = run(['--state', symbolic, '--out', source]); assert.equal(viaSymlink.status, 1); assert.match(viaSymlink.stderr, /--out/);
   const corrupt = run(['--state', source, '--out', join(directory, 'absent.json')]); assert.equal(corrupt.status, 1); assert.ok(!corrupt.stderr.includes(secret));
+  await assert.rejects(stat(join(directory, 'absent.json')), { code: 'ENOENT' });
+});
+
+test('CLI refuses a source or output reached through a file symlink', async t => {
+  if (!(await canCreateFileSymlinks())) {
+    t.skip('file symlinks cannot be created without Windows Developer Mode or SeCreateSymbolicLinkPrivilege');
+    return;
+  }
+  const directory = await tempWorkspace('native-replay-symlink-');
+  const source = join(directory, 'source.json'), symbolic = join(directory, 'symlink.json');
+  await writeFile(source, '{invalid SENSITIVE-DO-NOT-EXPORT');
+  await symlink(source, symbolic);
+  const before = hash(await readFile(source));
+  const asOutput = run(['--state', source, '--out', symbolic]);
+  assert.equal(asOutput.status, 1); assert.match(asOutput.stderr, /--out/); assert.ok(!asOutput.stderr.includes(secret));
+  const asSource = run(['--state', symbolic, '--out', source]);
+  assert.equal(asSource.status, 1); assert.match(asSource.stderr, /--out/); assert.ok(!asSource.stderr.includes(secret));
+  assert.equal(hash(await readFile(source)), before);
   await assert.rejects(stat(join(directory, 'absent.json')), { code: 'ENOENT' });
 });

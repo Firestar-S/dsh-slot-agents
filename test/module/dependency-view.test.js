@@ -7,7 +7,7 @@ import vm from 'node:vm';
 import { saAssetKindLabel } from '../../src/dashboard/zh-cn.js';
 import { DependencyView } from '../../src/dashboard/dependency-view.js';
 
-const dependencyTestSource = (await readFile(new URL('../../src/dashboard/dependency-view.js', import.meta.url), 'utf8')).replace(/^import .*;\n/gm, '').replace(/^export /gm, '');
+const dependencyTestSource = (await readFile(new URL('../../src/dashboard/dependency-view.js', import.meta.url), 'utf8')).replace(/\r\n?/g, '\n').replace(/^import .*;\n/gm, '').replace(/^export /gm, '');
 const dependencyTestRef = { id: 'asset / &', revision: 2, hash: 'a'.repeat(64) };
 const dependencyTestData = () => ({ nodes: [{ key: 'root', kind: 'modules', ref: dependencyTestRef, title: '<script>root</script>', status: 'resolved' }, { key: 'skill', kind: 'skills', ref: { ...dependencyTestRef, id: 'skill' }, title: '<img onerror=x>', status: 'error' }, { key: 'inexact', kind: 'documents', ref: { id: 'unknown' } }], edges: [{ from: 'root', to: 'skill', relation: '<relation>', position: 0 }, { from: 'skill', to: 'root', relation: 'extends' }], coverage: { complete: false, truncated: true }, errors: [{ code: 'cycle', message: '<cycle detected>' }, { code: 'DEPENDENCY_LIMIT', message: 'Dependency traversal was truncated by the node or depth limit.', key: 'root' }], readOnly: true });
 const dependencyTestDeferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };

@@ -80,7 +80,13 @@ test('node test runner returns totals and keeps early failures in bounded excerp
 
 test('signal termination cannot be reported as success', () => {
   const result = run(['node', '-e', 'process.kill(process.pid, "SIGTERM")']);
-  assert.equal(result.status, 143);
-  assert.match(result.stdout, /Signal: SIGTERM/);
+  // On POSIX Node reports the signal and the verifier maps it to 128+signal.
+  // Windows terminates the child with a nonzero exit code without a signal
+  // marker; the safety property is identical and must still be a failure.
+  assert.notEqual(result.status, 0);
+  if (process.platform !== 'win32') {
+    assert.equal(result.status, 143);
+    assert.match(result.stdout, /Signal: SIGTERM/);
+  }
   assert.match(result.stdout, /\[FAIL\]/);
 });

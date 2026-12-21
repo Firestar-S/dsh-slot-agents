@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { PackageStore } from '../../src/store/package-store.js';
 import { materializeSkill, materializePackageTools, packageToolName, hostOutputSchema } from '../../src/module/tools.js';
+import { canCreateFileSymlinks } from '../support/platform-fs.js';
 
 test('Host presentation projects nested bounds without mutating native output validation', () => {
   const schema = { type: 'object', properties: { rows: { type: 'array', minItems: 1, maxItems: 3, items: { type: 'integer', minimum: 0, maximum: 99 } } }, required: ['rows'], additionalProperties: false };
@@ -46,7 +47,7 @@ test('materializes context and host-complete ToolDefinitions with JSON subproces
 });
 
 test('package-owned module tools share the same materialization without skill metadata', async (t) => {
-  const { entry } = await fixture(t, { kind: 'modules', source: `process.stdout.write(JSON.stringify({value:process.cwd().endsWith('/1')?3:0}));` });
+  const { entry } = await fixture(t, { kind: 'modules', source: `process.stdout.write(JSON.stringify({value:process.cwd().split(/[\\\\/]/).pop()==='1'?3:0}));` });
   const [tool] = await materializePackageTools(entry, { alias: 'module', authorize: () => true });
   assert.deepEqual(await tool.execute({ value: 0 }), { value: 3 });
   await assert.rejects(materializeSkill(entry), /native skill/);
@@ -128,10 +129,22 @@ test('timeout and abort kill owned subprocess and report no compensation', async
   try { await assert.rejects(execution, /aborted/); } finally { clearTimeout(timer); }
 });
 
-test('rejects traversal, missing files, non-package files and symlink sources', async (t) => {
+test('rejects traversal, missing files and non-package files', async (t) => {
   for (const path of ['../escape.mjs', '/absolute.mjs', 'a\\b', './tool.mjs', 'a//b', 'C:/x']) {
     const { entry } = await fixture(t, { tool: declaration({ entry: path }) });
     await assert.rejects(materializePackageTools(entry, { alias: 'test', authorize: () => true }), /package-relative/);
+  }
+  const { entry: missing } = await fixture(t, { tool: declaration({ entry: 'missing.mjs' }) });
+  await assert.rejects(materializePackageTools(missing, { alias: 'test', authorize: () => true }), { code: 'ENOENT' });
+  const { entry: unowned } = await fixture(t, { tool: declaration({ entry: 'unlisted.mjs' }) });
+  await writeFile(join(unowned.packageRoot, 'unlisted.mjs'), script);
+  await assert.rejects(materializePackageTools(unowned, { alias: 'test', authorize: () => true }), /not owned/);
+});
+
+test('rejects a package tool whose source file is a symbolic link', async (t) => {
+  if (!(await canCreateFileSymlinks())) {
+    t.skip('file symlinks cannot be created without Windows Developer Mode or SeCreateSymbolicLinkPrivilege');
+    return;
   }
   const { entry, workspace } = await fixture(t);
   const outside = join(workspace, 'outside.mjs');
@@ -141,11 +154,6 @@ test('rejects traversal, missing files, non-package files and symlink sources', 
   await rm(source);
   await symlink(outside, source);
   await assert.rejects(materializePackageTools(entry, { alias: 'test', authorize: () => true }), /symlink/);
-  const { entry: missing } = await fixture(t, { tool: declaration({ entry: 'missing.mjs' }) });
-  await assert.rejects(materializePackageTools(missing, { alias: 'test', authorize: () => true }), { code: 'ENOENT' });
-  const { entry: unowned } = await fixture(t, { tool: declaration({ entry: 'unlisted.mjs' }) });
-  await writeFile(join(unowned.packageRoot, 'unlisted.mjs'), script);
-  await assert.rejects(materializePackageTools(unowned, { alias: 'test', authorize: () => true }), /not owned/);
 });
 
 test('rechecks pinned implementation and manifest on invocation, snapshots identity', async (t) => {
