@@ -39,6 +39,18 @@ function fixture() {
   return { ctx, runtime, root, agent, seen, invoke, reject(value) { rejection = value; } };
 }
 
+test('busy writer keeps the view discoverable but exposes no writable root', async () => {
+  const h = fixture();
+  const recovery = { sessionId: 'held', role: 'Supervisor', tasks: [], sessions: [] };
+  const options = { restoreRoot: async () => { throw Object.assign(Error('busy'), { code: 'ROLE_WRITER_BUSY', recovery }); } };
+  const setup = await h.invoke('setup', { options });
+  assert.equal(setup.body.loaded, false);
+  assert.equal(setup.body.recoveryRequired, true);
+  assert.deepEqual((await h.invoke('state', { options })).body, { rootId: 'root', recovery });
+  assert.equal((await h.invoke('action', { options, method: 'POST', body: { rootId: 'root', name: 'noop' } })).status, 409);
+  assert.deepEqual(h.seen, []);
+});
+
 test('DSH 0.3 WebServer admission passes the owner Peer without Connection.requestRejection', async () => {
   const h = fixture();
   h.ctx.get = () => ({ admit() { throw new Error('WebServer performs admission before the handler'); } });

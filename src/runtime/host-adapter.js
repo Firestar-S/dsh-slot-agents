@@ -563,7 +563,22 @@ export class HostAdapter {
   }
 
   createRole(options) { return this._start(options, false); }
-  resumeRole(options) { return this._start(options, true); }
+  async resumeRole(options) {
+    // Never adopt an agent created outside our guarded setup. The registry may
+    // be empty while a previous writer drains, or during factory publication.
+    const message = `session "${options.id}" is already owned by an active write handle`;
+    for (const delay of [0, 150, 500, 1200]) {
+      if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+      options.signal?.throwIfAborted?.();
+      if (this.closed) throw new Error('HostAdapter is disposed');
+      if (this.ctx.agents.get?.(options.id)) continue;
+      try { return await this._start(options, true); }
+      catch (error) {
+        if (error.message !== message || this.rows.has(options.id)) throw error;
+      }
+    }
+    throw Object.assign(new Error(message), { code: 'ROLE_WRITER_BUSY', sessionId: options.id });
+  }
 
   async setupExisting(agent, options) {
     const row = this._row({ ...options, id: String(agent.id), rootAgent: agent });

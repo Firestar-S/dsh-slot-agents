@@ -195,6 +195,16 @@ test('request keeps a pending-session error code and the presence probe retries 
   cleanup();
 });
 
+test('a blocked root retains its workbench without claiming to be loaded', async () => {
+  const active = [];
+  const h = clientFixture([], async () => ({ ok: true, json: async () => ({ loaded: false, eligible: false, recoveryRequired: true }) }));
+  h.context.RootPresence({ sessionId: 'root', setActive: value => active.push(value) });
+  const cleanup = h.effects.at(-1)();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(active, [true]);
+  cleanup();
+});
+
 
 
 

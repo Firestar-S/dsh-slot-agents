@@ -395,12 +395,21 @@ export class ModuleRuntime {
             else await this.prepareCapability(root, member);
           }
           await this.prepareFixedContext(root, member);
-          member.row = await this.adapter.resumeRole(this.options(root, member));
+          try { member.row = await this.adapter.resumeRole(this.options(root, member)); }
+          catch (error) {
+            if (error.code === 'ROLE_WRITER_BUSY' && error.sessionId === descriptor.id) {
+              // Only expose display fields from the validated store, never tools or prompts.
+              error.recovery = { role: descriptor.role, sessionId: descriptor.id, updatedAt: record.updatedAt,
+                tasks: root.context.state.tasks.map(({ id, state }) => ({ id, state })),
+                sessions: record.sessions.map(({ id, role, displayName }) => ({ id, role, displayName })) };
+            }
+            throw error;
+          }
+          admitted.push(member.row);
           if (descriptor.callId) {
             const resumedCall = root.registry.callRecord(descriptor.callId);
             if (resumedCall) await this.applyNativeToolScope(root, member, resumedCall);
           }
-          admitted.push(member.row);
           this.members.set(member.id, member); this.roleSessionIds.add(member.id);
         }
         // Only never-sent entries may resume. Never guess whether a model/tool ran.

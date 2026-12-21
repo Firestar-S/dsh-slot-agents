@@ -408,6 +408,28 @@ test('malformed injected message cannot reach framework followup', async () => {
   await adapter.dispose();
 });
 
+test('writer collision before setup retries through guarded resume without creating a role', async () => {
+  const h = harness(), adapter = new HostAdapter(h.ctx);
+  const resume = h.ctx.agents.resume.bind(h.ctx.agents);
+  let attempts = 0;
+  h.ctx.agents.resume = async args => {
+    if (!attempts++) throw new Error(`session "${args.resumeSessionId}" is already owned by an active write handle`);
+    return resume(args);
+  };
+  const row = await adapter.resumeRole(opts(h, 'Provisioner', { presetId: 'slot-agents-worker' }));
+  assert.equal(attempts, 2); assert.equal(row.ready, true); assert.equal(h.calls.create.length, 0);
+  await adapter.dispose();
+});
+
+test('persistent live owner is never adopted, cancelled or disposed', async () => {
+  const h = harness(), adapter = new HostAdapter(h.ctx), options = opts(h);
+  const foreign = { id: options.id, cancel: assert.fail, dispose: assert.fail };
+  h.ctx.agents.get = () => foreign;
+  await assert.rejects(adapter.resumeRole(options), { code: 'ROLE_WRITER_BUSY', sessionId: options.id });
+  assert.equal(h.calls.resume.length, 0); assert.equal(adapter.rows.size, 0);
+  await adapter.dispose();
+});
+
 test('resume goes through authoritative resume setup without new seed or history', async () => {
   const h = harness();
   const adapter = new HostAdapter(h.ctx);

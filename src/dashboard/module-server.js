@@ -134,7 +134,15 @@ export function moduleDashboardHandler(ctx, runtime, operation, options = {}) {
           assert(typeof args.expectedHash === 'string' && /^[a-f0-9]{64}$/.test(args.expectedHash), '请先刷新存储预览');
         }
       }
-      if (operation !== 'load') await options.restoreRoot?.(args.rootId);
+      if (operation !== 'load') {
+        try { await options.restoreRoot?.(args.rootId); }
+        catch (error) {
+          if (error.code !== 'ROLE_WRITER_BUSY' || !error.recovery) throw error;
+          if (operation === 'setup') return send(res, 200, { loaded: false, eligible: false, native: true, slotAgents: true, recoveryRequired: true });
+          if (operation === 'state') return send(res, 200, { rootId: args.rootId, recovery: error.recovery });
+          return send(res, 409, { code: error.code, error: error.message });
+        }
+      }
       if (operation === 'setup' || operation === 'load') {
         const agent = ctx.agents.get(args.rootId);
         // The Web client probes this route while a restored session is still

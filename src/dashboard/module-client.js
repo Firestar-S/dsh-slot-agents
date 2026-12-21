@@ -263,6 +263,20 @@ export function ModuleView({ sessionId, session, ctx }) {
     return action('resolve_request', { requestId: item.id, decision: decision.trim(), note: note ?? '' });
   };
 
+  if (state?.recovery) {
+    const snapshot = state.recovery;
+    const role = snapshot.role === 'Supervisor' ? '主管（Supervisor）' : snapshot.role;
+    return h('section', { className: 'slot-module-dashboard' },
+      h('style', null, DASHBOARD_STYLE + WORKBENCH_STYLE + OVERVIEW_STYLE),
+      h('div', { className: 'sa-shell', style: { overflowWrap: 'anywhere' } },
+        h('header', { className: 'sa-top' }, h('strong', null, 'Slot Agents · 只读记录'),
+          button(busy ? '正在恢复…' : '重试恢复', () => run(refresh), busy, 'primary')),
+        h('div', { className: 'sa-alert sa-alert-error', role: 'alert' },
+          `${role} 会话已被占用：${snapshot.sessionId}。团队尚未恢复。请等待该会话释放，或退出 DSH 后先打开根会话，再重试。`, error && ` ${error}`),
+        h('p', { className: 'sa-muted' }, '以下为上次保存的记录，不代表实时状态。', snapshot.updatedAt ? new Date(snapshot.updatedAt).toLocaleString() : ''),
+        card({ icon: 'network', title: `任务（${snapshot.tasks.length}）`, children: h('ul', null, snapshot.tasks.map(t => h('li', { key: t.id }, `${t.id} · ${t.state}`))) }),
+        card({ icon: 'network', title: `角色（${snapshot.sessions.length}）`, children: h('ul', null, snapshot.sessions.map(s => h('li', { key: s.id }, `${s.displayName || s.role} · ${s.id}${s.id === snapshot.sessionId ? '（占用）' : ''}`))) })));
+  }
   if (!state) return h('section', { className: 'slot-module-dashboard' },
     h('style', null, DASHBOARD_STYLE + WORKBENCH_STYLE + OVERVIEW_STYLE + TASK_DETAIL_STYLE),
     h('div', { className: 'sa-shell' },
@@ -491,7 +505,7 @@ export function RootPresence({ sessionId, setActive }) {
       let active = false, retry = false;
       try {
         const setup = await request(`/setup?rootId=${encodeURIComponent(sessionId)}`, undefined, controller.signal);
-        active = setup?.loaded === true || (setup?.eligible === true && setup?.slotAgents === true);
+        active = setup?.loaded === true || setup?.recoveryRequired === true || (setup?.eligible === true && setup?.slotAgents === true);
         // A blank session may still select the slot-agents preset later; keep
         // watching only that transitional case. Settled non-slot sessions stop.
         retry = !active && setup?.eligible === true;
