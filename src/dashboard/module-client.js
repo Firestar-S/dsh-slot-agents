@@ -353,8 +353,11 @@ export function ModuleView({ sessionId, session, ctx }) {
       throw err;
     } finally { guarded(updateStorageJob)(''); }
   });
-  const storagePanel = workspaceTab === 'storage' ? card({ title: '存储管理', sub: `仅本根会话 · ${rootId}`,
-    children: h('div', { 'aria-busy': Boolean(storageJob) },
+  const storagePanel = workspaceTab === 'runtime' ? h('details', { key: rootId, className: 'sa-card' },
+    h('summary', { style: { cursor: 'pointer', padding: '12px 16px', fontWeight: 600 } }, '存储管理',
+      h('span', { className: 'sa-muted' }, ` · ${storageJob || '统计、校验与清理'}`)),
+    h('div', { 'aria-busy': Boolean(storageJob), style: { padding: '0 16px 12px' } },
+      h('p', { className: 'sa-muted' }, `仅本根会话 · ${rootId}`),
       h('div', { className: 'sa-workbench-toolbar' },
         button(storageLabels.stats, () => maintain('stats'), busy, 'primary'),
         button(storageLabels.verify, () => maintain('verify'), busy)),
@@ -369,14 +372,13 @@ export function ModuleView({ sessionId, session, ctx }) {
         button(storageLabels.migrate, () => maintain('migrate'), busy || !storage?.revisions, 'sm')),
       row('清理预览', storage && !storage.unusedFiles ? '没有可清理的内容。' : '仅永久删除无引用内容，不删除历史快照。执行前将再次确认。',
         button(storageLabels.clean, () => maintain('clean'), busy || !storage?.unusedFiles, 'sm warn')),
-      h('p', { className: 'sa-muted' }, '请在协调员空闲时迁移或清理。存储统计不随工作台自动刷新。')) }) : null;
+      h('p', { className: 'sa-muted' }, '请在协调员空闲时迁移或清理。存储统计不随工作台自动刷新。'))) : null;
   const tabs = h('nav', { className: 'sa-tabs', 'aria-label': '工作台视图' },
     ...[
       ['runtime', '运行工作台'],
       ['assets', '资产工作区'],
       ['tools', '工具管理'],
       ['dossier', '任务详情'],
-      ['storage', '存储管理'],
     ].map(([id, label]) => button(label, () => {
       if (!current()) return;
       setWorkspaceTab(id);
@@ -469,12 +471,12 @@ export function ModuleView({ sessionId, session, ctx }) {
         pausedBlock,
         stalledBlock,
         tabs,
-        storagePanel,
         assetsPanel,
         workspaceTab === 'tools' ? h(ToolManager, { key: rootId, rootId, request: scopedRequest }) : null,
         dossierPanel,
         runtimeGrid,
-        rawDetail)));
+        rawDetail,
+        storagePanel)));
 }
 
 // The view tab is intentionally session-local. A single global registration

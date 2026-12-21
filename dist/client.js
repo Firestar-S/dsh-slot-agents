@@ -989,7 +989,20 @@ function AssetWorkspace({ rootId, request, onError, toolsOnly = false }) {
 
 
 const toolEffectLabels = { read: '读取', 'read-media': '读取媒体', write: '写文件', generate: '生成资产', network: '联网', execute: '执行程序', 'external-write': '修改外部服务' };
-const toolJson = value => h('pre', { className: 'sa-code' }, JSON.stringify(value, null, 2));
+function ToolSnippet({ text }) {
+  const [message, setMessage] = useState('');
+  return h('div', null,
+    h('pre', { className: 'sa-code' }, text),
+    h('div', { className: 'sa-top-actions' },
+      h('button', { type: 'button', className: 'sa-btn', onClick: async () => {
+        try { await navigator.clipboard.writeText(text); setMessage('已复制'); }
+        catch { setMessage('无法访问剪贴板，请手动复制上方内容'); }
+      } }, '复制配置'), h('span', { role: 'status' }, message)));
+}
+function toolJson(value) {
+  const text = JSON.stringify(value, null, 2);
+  return h(ToolSnippet, { key: text, text });
+}
 
 function HostToolGuide({ entry, effects }) {
   const [selected, setSelected] = useState(entry.effects ?? []);
@@ -1008,20 +1021,25 @@ function HostToolGuide({ entry, effects }) {
     toolJson({ positions: { worker: { role: 'Agent', tools: { allow: [entry.name] } } } }));
 }
 
-function HostToolList({ catalog, query, status }) {
+function HostToolList({ catalog, query, status, effect = '' }) {
   const rows = catalog.entries.filter(entry =>
     (status === 'all' || entry.registered === (status === 'registered')) &&
+    (!effect || entry.effects?.includes(effect)) &&
     `${entry.name} ${entry.description ?? ''}`.toLowerCase().includes(query.trim().toLowerCase()));
   return h('div', null,
     !catalog.discoveryAvailable ? h('p', { className: 'sa-alert' }, '无法发现宿主工具，以下仅显示注册策略。') : null,
     h('p', { className: 'sa-muted', role: 'status' }, `匹配 ${rows.length} / ${catalog.entries.length} 项`),
-    ...rows.map(entry => h('div', { key: entry.name, className: 'sa-row' },
+    !rows.length ? h('p', null, '没有匹配的工具，请调整搜索条件或重新发现。') : null,
+    ...rows.map(entry => h('div', { key: entry.name, className: 'sa-row sa-tool-item' },
       h('div', { className: 'sa-row-main' },
-        h('div', { className: 'sa-row-title' }, entry.name),
-        h('div', { className: 'sa-row-meta' }, [entry.source === 'builtin' ? '内置策略' : '宿主工具',
-          entry.registered ? '已授权' : '未授权', catalog.discoveryAvailable ? (entry.found ? '已发现' : '未发现') : '未知',
-          ...(entry.registered ? [entry.readOnly ? '只读可用' : '只读禁用', ...entry.effects.map(effect => toolEffectLabels[effect] ?? effect)] : [])].join(' · ')),
-        h('p', { className: 'sa-muted' }, entry.description),
+        h('div', { className: 'sa-top-actions' }, h('strong', null, entry.name),
+          h('span', { className: entry.registered ? 'sa-pill sa-pill-green' : 'sa-pill' }, entry.registered ? '已授权' : '未授权'),
+          h('span', { className: catalog.discoveryAvailable && !entry.found ? 'sa-pill sa-pill-amber' : 'sa-pill' },
+            catalog.discoveryAvailable ? (entry.found ? '已发现' : '未发现') : '发现状态未知')),
+        h('p', null, entry.description),
+        h('div', { className: 'sa-top-actions sa-muted' }, entry.source === 'builtin' ? '内置策略' : '宿主工具',
+          h('span', null, entry.registered ? (entry.readOnly ? '只读可用' : '只读禁用') : null),
+          ...(entry.effects ?? []).map(item => h('span', { key: item, className: 'sa-pill sa-pill-blue' }, toolEffectLabels[item] ?? item))),
         h(HostToolGuide, { entry, effects: catalog.effects })))));
 }
 
@@ -1029,6 +1047,7 @@ function ToolManager({ rootId, request }) {
   const [catalog, setCatalog] = useState(null), [query, setQuery] = useState(''), [status, setStatus] = useState('all');
   const [error, setError] = useState(''), [revision, setRevision] = useState(0);
   const [packages, setPackages] = useState(false);
+  const [effect, setEffect] = useState('');
   useEffect(() => {
     const controller = new AbortController();
     setError(''); setCatalog(null);
@@ -1037,12 +1056,17 @@ function ToolManager({ rootId, request }) {
       .catch(err => { if (!controller.signal.aborted) setError(err.message); });
     return () => controller.abort();
   }, [rootId, revision]);
-  return h('section', { className: 'sa-card', 'aria-label': '工具管理' },
+  return h('section', { className: 'sa-card sa-tools', 'aria-label': '工具管理' },
+    h('style', null, `.sa-tools{padding:16px}.sa-tool-item summary,.sa-package-guide>summary{cursor:pointer;color:var(--sa-blue);font-weight:600;padding:8px 0}
+      .sa-tools input[type=search]{flex:1 1 220px}.sa-tools .sa-tool-item{padding:14px 0;border-top:1px solid var(--sa-border);overflow-wrap:anywhere}
+      .sa-tool-item strong{font:600 14px monospace}.sa-tool-item p{margin:6px 0;line-height:1.65}
+      .sa-tool-item details[open],.sa-package-guide{background:var(--sa-surface-2);padding:8px 12px;border-radius:8px;margin-top:8px}
+      .sa-tool-item label{cursor:pointer;padding:5px}.sa-tool-item .sa-pill{font-size:12px}`),
     h('div', { className: 'sa-top-actions' },
       ...['宿主工具', '独立工具包'].map((text, index) => h('button', { key: text, type: 'button', 'aria-pressed': packages === Boolean(index),
         className: packages === Boolean(index) ? 'sa-btn sa-btn-primary' : 'sa-btn', onClick: () => setPackages(Boolean(index)) }, text))),
     packages ? h('div', null,
-      h('details', null, h('summary', null, '如何发布自己的程序工具？'),
+      h('details', { className: 'sa-package-guide' }, h('summary', null, '如何发布自己的程序工具？'),
         h('p', null, '在插件目录运行以下命令。DIR 是工具包目录，ID 是工具标识，LIBRARY 是工作区资料库。初始化后先编辑程序和定义，审查代码后再发布。'),
         h('pre', { className: 'sa-code' }, 'node scripts/tool.mjs init DIR ID\nnode scripts/tool.mjs validate DIR\nnode scripts/tool.mjs publish DIR LIBRARY --apply')),
       h(AssetWorkspace, { rootId, request, toolsOnly: true }))
@@ -1051,10 +1075,14 @@ function ToolManager({ rootId, request }) {
         h('div', { className: 'sa-workbench-toolbar' },
           h('input', { type: 'search', value: query, 'aria-label': '搜索宿主工具', placeholder: '按工具名或描述搜索', onChange: e => setQuery(e.target.value) }),
           h('select', { value: status, 'aria-label': '工具授权状态', onChange: e => setStatus(e.target.value) },
-            h('option', { value: 'all' }, '全部'), h('option', { value: 'registered' }, '已授权'), h('option', { value: 'candidate' }, '未授权')),
+            h('option', { value: 'all' }, '全部授权状态'), h('option', { value: 'registered' }, '已授权'), h('option', { value: 'candidate' }, '未授权')),
+          h('select', { value: effect, 'aria-label': '工具行为', onChange: e => setEffect(e.target.value) },
+            h('option', { value: '' }, '全部行为'), ...(catalog?.effects ?? []).map(id => h('option', { key: id, value: id }, toolEffectLabels[id] ?? id))),
+          h('button', { className: 'sa-btn', type: 'button', disabled: !query && !effect && status === 'all',
+            onClick: () => { setQuery(''); setEffect(''); setStatus('all'); } }, '重置筛选'),
           h('button', { className: 'sa-btn', type: 'button', onClick: () => setRevision(n => n + 1) }, '重新发现')),
         error ? h('p', { className: 'sa-alert sa-alert-error', role: 'alert' }, error) : catalog
-          ? h(HostToolList, { key: revision, catalog, query, status }) : h('p', { role: 'status' }, '正在读取工具目录…')));
+          ? h(HostToolList, { key: revision, catalog, query, status, effect }) : h('p', { role: 'status' }, '正在读取工具目录…')));
 }
 
 
@@ -2225,8 +2253,11 @@ function ModuleView({ sessionId, session, ctx }) {
       throw err;
     } finally { guarded(updateStorageJob)(''); }
   });
-  const storagePanel = workspaceTab === 'storage' ? card({ title: '存储管理', sub: `仅本根会话 · ${rootId}`,
-    children: h('div', { 'aria-busy': Boolean(storageJob) },
+  const storagePanel = workspaceTab === 'runtime' ? h('details', { key: rootId, className: 'sa-card' },
+    h('summary', { style: { cursor: 'pointer', padding: '12px 16px', fontWeight: 600 } }, '存储管理',
+      h('span', { className: 'sa-muted' }, ` · ${storageJob || '统计、校验与清理'}`)),
+    h('div', { 'aria-busy': Boolean(storageJob), style: { padding: '0 16px 12px' } },
+      h('p', { className: 'sa-muted' }, `仅本根会话 · ${rootId}`),
       h('div', { className: 'sa-workbench-toolbar' },
         button(storageLabels.stats, () => maintain('stats'), busy, 'primary'),
         button(storageLabels.verify, () => maintain('verify'), busy)),
@@ -2241,14 +2272,13 @@ function ModuleView({ sessionId, session, ctx }) {
         button(storageLabels.migrate, () => maintain('migrate'), busy || !storage?.revisions, 'sm')),
       row('清理预览', storage && !storage.unusedFiles ? '没有可清理的内容。' : '仅永久删除无引用内容，不删除历史快照。执行前将再次确认。',
         button(storageLabels.clean, () => maintain('clean'), busy || !storage?.unusedFiles, 'sm warn')),
-      h('p', { className: 'sa-muted' }, '请在协调员空闲时迁移或清理。存储统计不随工作台自动刷新。')) }) : null;
+      h('p', { className: 'sa-muted' }, '请在协调员空闲时迁移或清理。存储统计不随工作台自动刷新。'))) : null;
   const tabs = h('nav', { className: 'sa-tabs', 'aria-label': '工作台视图' },
     ...[
       ['runtime', '运行工作台'],
       ['assets', '资产工作区'],
       ['tools', '工具管理'],
       ['dossier', '任务详情'],
-      ['storage', '存储管理'],
     ].map(([id, label]) => button(label, () => {
       if (!current()) return;
       setWorkspaceTab(id);
@@ -2341,12 +2371,12 @@ function ModuleView({ sessionId, session, ctx }) {
         pausedBlock,
         stalledBlock,
         tabs,
-        storagePanel,
         assetsPanel,
         workspaceTab === 'tools' ? h(ToolManager, { key: rootId, rootId, request: scopedRequest }) : null,
         dossierPanel,
         runtimeGrid,
-        rawDetail)));
+        rawDetail,
+        storagePanel)));
 }
 
 // The view tab is intentionally session-local. A single global registration
