@@ -8,6 +8,7 @@ import { normalizeDisplayName } from '../core/names.js';
 import { HostAdapter } from './host-adapter.js';
 import { waitForAgentToolDefinitions } from './agent-tools.js';
 import { compactNotice } from './model-projection.js';
+import { supervisorWire } from './supervisor-wire.js';
 import { TaskContext } from './task-context.js';
 import { taskArchivePreview, archiveTask, confirmTask } from './task-archive.js';
 import { CallQueue } from './call-queue.js';
@@ -906,7 +907,8 @@ export class ModuleRuntime {
     // queued delivery must show the seats as they are when the role reads it.
     const member = this.members.get(String(recipient?.agent?.id));
     const routed = member?.role === ROLE.Supervisor && member.instanceId
-      ? { ...value, roster: this.supervisorRoster(root, member.instanceId, member.assignment?.callId && root.registry.callRecord(member.assignment.callId).readOnly) }
+      ? supervisorWire(member, value, this.supervisorRoster(root, member.instanceId,
+        member.assignment?.callId && root.registry.callRecord(member.assignment.callId).readOnly))
       : value;
     const message = this.adapter.followup(recipient, JSON.stringify(compactNotice(routed)), {
       source: systemNotice ? { kind: 'slot-agents', form: 'notice', summary: value.purpose }
