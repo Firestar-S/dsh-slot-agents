@@ -17,5 +17,6 @@ Slot Agents 是 DeepSeek Harness 的原生多代理团队插件。本目录只�
 - [消息与输入投影](slot-agents/core/message-projection.md)：各角色能看到什么，以及导致暂停的交接失败如何处理。
 - [Native 存储](slot-agents/core/slot-store.md)：不可变状态版本、manifest、anchor 和恢复边界。
 - [Native skills 与包工具](skills.md)：skill 上下文、JSON-stdio 工具实现和权限边界。
+- [能力策略扩展](CAPABILITY-POLICIES.md)：私有领域如何注册不透明授权、接管工具可见性并在 Host 调用前强制检查，以及 `preview_capabilities` 的语义。
 
 当前版本只面向 native module 架构。旧 workflow、employee、roster 和旧工作台说明不属于当前 API；如果旧会话提示 legacy runtime，请保留原记录并新建会话。

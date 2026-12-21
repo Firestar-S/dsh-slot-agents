@@ -10,6 +10,7 @@ import { DEFAULT_NATIVE_TOOL_NAMES } from './core/taxonomy.js';
 import { waitForAgentToolNames } from './runtime/agent-tools.js';
 import Schema from '@deepseek-ai/schemastery';
 import { createToolRegistry, HOST_TOOL_EFFECTS } from './core/tool-registry.js';
+import { CapabilityPolicies } from './runtime/capability-policies.js';
 
 export const Config = Schema.object({
   globalLibrary: Schema.string().default('').description('可选的共享资料库绝对路径。仅供读取；留空不跨工作区检索。'),
@@ -45,8 +46,15 @@ export async function apply(ctx, config = {}) {
     open: (rootId, agent) => ModuleStore.discover({ workspace: workspaceOf(agent), rootId, anchor }),
     exists: (rootId, agent) => ModuleStore.exists({ workspace: workspaceOf(agent), rootId }),
   };
-  const runtime = new ModuleRuntime(ctx, { roots, toolRegistry, library: workspace => new LayeredLibrary({ workspace, globalLibrary: config.globalLibrary }) });
+  const capabilityPolicies = new CapabilityPolicies();
+  const runtime = new ModuleRuntime(ctx, { roots, toolRegistry, capabilityPolicies, library: workspace => new LayeredLibrary({ workspace, globalLibrary: config.globalLibrary }) });
   activeRuntime = runtime;
+  // Narrow, mechanism-only extension surface for independently packaged domain
+  // policies. The core never parses a namespace's vocabulary or grants it here.
+  if (typeof ctx.provide === 'function') ctx.provide('slotAgents', Object.freeze({
+    apiVersion: 1,
+    capabilities: capabilityPolicies,
+  }));
   const starts = new Map(), gates = new WeakSet(), gateDisposers = [];
   const isRoleSession = id => runtime.isRoleSession(id) || runtime.adapter.isRoleSession?.(id) === true;
   let closed = false, recovery = Promise.resolve();

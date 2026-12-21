@@ -134,9 +134,9 @@ export class WorkPlanner {
     const candidate = { id: '__capability-preview', role: ROLE.Agent, instanceId: instance.id, position, ...(instance.module.positions[position] ? {} : { capability: this.ports.memberSpec(root, seat) }) };
     await this.ports.prepareCapability(root, candidate);
     const registry = root.toolRegistry ?? defaultToolRegistry;
-    const policy = this.ports.memberSpec(root, seat)?.tools;
-    const executionTools = (policy?.allow ?? []).filter(name => registry.has(name) && !policy.deny?.includes(name)
-      && (!call.readOnly || registry.isReadOnly(name)));
+    // The reviewed work order is the same seat/call ceiling the Host will mount
+    // and guard: legacy readOnly plus all registered domain capability policies.
+    const executionTools = this.ports.capabilityToolCeiling(root, seat, call);
     // Package scripts cannot attest to their own side effects. Never sign them
     // into a read-only work order or grant a read-only policy approval for one.
     const scripts = call.readOnly ? [] : (seat.packageTools ?? []).map(tool => tool.name);

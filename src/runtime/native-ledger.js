@@ -64,7 +64,7 @@ export class NativeLedger {
 
   #actor(id) {
     const actor = this.record.ledger.actors[id];
-    if (!actor) throw new Error('Unknown actor');
+    if (!actor) throw new Error(`Unknown actor ${JSON.stringify(id)}; registered: ${Object.keys(this.record.ledger.actors).join(', ') || '(none)'}`);
     return actor;
   }
 

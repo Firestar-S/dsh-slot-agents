@@ -12,6 +12,7 @@ export { createToolRegistry, defaultToolRegistry, HOST_TOOL_EFFECTS } from './co
 export { suggestWiring } from './module/suggest.js';
 export { ModuleAuthoring } from './module/authoring.js';
 export { MODULE_RUNTIME_VERSION } from './runtime/module-runtime.js';
+export { CAPABILITY_API_VERSION, CapabilityPolicies, CapabilityPolicyError, normalizeAuthorization } from './runtime/capability-policies.js';
 export { ModuleMonitor } from './runtime/module-monitor.js';
 export { inspectRecovery, recoveryPlan } from './runtime/module-recovery.js';
 export { registerHandle, resolveHandle, revokeHandle, inspectPeer } from './runtime/module-peers.js';

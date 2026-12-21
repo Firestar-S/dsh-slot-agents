@@ -22,6 +22,7 @@ const MAX_PEER_HANDLES = 8;
 // reactivate_group and inspect_assignment. Ports close over the invoking member.
 const tools = {
   list_active_tasks: { run: listActiveTasks },
+  preview_capabilities: { run: ({ root, member, args, ports }) => ports.previewCapabilities(root, member, args) },
   select_task: { run: ({ root, member, args }) => {
     if (member.role !== ROLE.Coordinator) throw new Error('Only Coordinator routes user tasks');
     return root.context.select(args.taskId);
@@ -185,7 +186,9 @@ function listActiveTasks({ root, ports }) {
   const retiredInstances = (root.record.moduleInstances ?? [])
     .filter(item => item.status === 'retired' && item.ownerId === ports.ownerId)
     .map(item => ({ id: item.id, alias: item.alias, status: item.status }));
-  return { tasks: root.context.active().map(task => ports.taskStatus(task)), retiredInstances };
+  return { tasks: root.context.active().map(task => ports.taskStatus(task)), retiredInstances,
+    root: { paused: Boolean(root.record.paused), userPaused: Boolean(root.record.userPaused),
+      pauseReason: root.record.pauseReason ?? null, dispatchAllowed: !root.record.paused && root.record.userPaused !== true } };
 }
 
 function bindPeer({ root, ports, args }) {

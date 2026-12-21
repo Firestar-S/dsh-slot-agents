@@ -50,6 +50,23 @@ test('plugin registers only minimal native commands and closes real lifecycle', 
   assert.match(wrong.text, /Exact live/);
 });
 
+test('plugin exposes the narrow capability-policy registration seam to private extensions', async (t) => {
+  const h = await fixture(t);
+  let offered;
+  h.ctx.provide = (name, value) => { assert.equal(name, 'slotAgents'); offered = value; return () => {}; };
+  await apply(h.ctx);
+  assert.equal(offered.apiVersion, 1);
+  assert.equal(offered.capabilities, currentRuntime().capabilityPolicies);
+  let dispose;
+  h.ctx.effect(() => (dispose = offered.capabilities.register({
+    id: 'private.fixture', version: '1.0.0', tools: ['read'],
+    compile: request => ({ allow: request?.read === true ? ['read'] : [] }),
+  })));
+  assert.equal(offered.capabilities.owner('read').id, 'private.fixture');
+  dispose();
+  assert.equal(offered.capabilities.owner('read'), undefined);
+});
+
 test('new-session command compiles a native default and first-request gate waits initialization', async (t) => {
   const h = await fixture(t);
   await apply(h.ctx);

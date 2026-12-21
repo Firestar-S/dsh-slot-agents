@@ -182,8 +182,12 @@ export class HostAdapter {
         // action was refused instead of the opaque generic sentence.
         if (allowed !== true) return typeof allowed === 'string' && allowed.trim() ? allowed : 'Host runtime denied this role action';
       }
-    } catch {
-      return 'Host runtime authorization failed';
+    } catch (error) {
+      // Keep the fail-closed result, but never discard the cause: the previous
+      // constant string made a provider race indistinguishable from a policy
+      // denial and left callers guessing which layer to repair.
+      const detail = error instanceof Error ? error.message : String(error);
+      return `Host runtime authorization failed: ${detail.slice(0, 500) || 'unknown guard error'}`;
     }
     return undefined;
   }
@@ -201,11 +205,14 @@ export class HostAdapter {
       : new Set([...visibleNative, ...row.tools.map(tool => tool.name)]);
     const extra = names.filter((name) => !expected.has(name));
     const missing = [...expected].filter((name) => !actual.has(name));
-    // Our own tools must be present and unique in every case. For the native root, a
-    // foreign tool that appears after we restricted the session is tolerated unless it
-    // is a generic-delegation tool: killing the whole Coordinator session over one
-    // late plugin tool is worse than denying that tool (the guard already blocks it).
-    const dangerous = row.nativeRoot ? extra.filter(name => FORBIDDEN.has(name)) : extra;
+    // Our own tools must be present and unique in every case. A foreign tool
+    // installed asynchronously on this exact agent scope (for example a Host
+    // feature that auto-attaches after creation) cannot be removed by restrict,
+    // but the guard denies it. Tolerate that harmless presentation drift for
+    // every role; only generic delegation tools are a privilege-boundary failure
+    // that must quarantine the row. Core role tools and registered native/package
+    // tools remain exactly as reviewed.
+    const dangerous = extra.filter(name => FORBIDDEN.has(name));
     const fatal = missing.length || names.length !== actual.size || dangerous.length > 0;
     if (fatal) {
       throw new Error(`role ${row.role} schema mismatch; extra: ${(dangerous.length ? dangerous : extra).join(', ') || '(none)'}; missing: ${missing.join(', ') || '(none)'}. Own-scope tools cannot be hidden by restrict; use a role-safe preset.`);

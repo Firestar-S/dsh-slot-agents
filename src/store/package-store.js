@@ -87,7 +87,7 @@ async function state(path) {
 async function directory(path, { create = false } = {}) {
   const absolute = resolve(path);
   let current = parse(absolute).root;
-  for (const part of absolute.slice(current.length).split('/').filter(Boolean)) {
+  for (const part of absolute.slice(current.length).split(/[\\/]/).filter(Boolean)) {
     current = join(current, part);
     let info = await state(current);
     if (!info && create) {

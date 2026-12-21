@@ -16,10 +16,10 @@
 
 ```sh
 # 从 npm 安装
-dsh plugin --profile demo add dsh-slot-agents@0.7.1
+dsh plugin --profile demo add dsh-slot-agents@0.8.0
 
 # 拿到本地安装包后，在下载目录执行
-dsh plugin --profile demo add ./dsh-slot-agents-0.7.1.tgz
+dsh plugin --profile demo add ./dsh-slot-agents-0.8.0.tgz
 
 # 开发试用：替换为本机源码目录的绝对路径
 dsh plugin --profile demo add /absolute/path/to/dsh-slot-agents
@@ -73,7 +73,7 @@ Q：多Agent协同后是否会带来缓存命中率下降的问题，导致费�
 
 ## 增加自己的工具
 
-无需修改插件源码。已有 DSH 工具用插件配置 `hostTools` 显式登记，再让指定 Agent 通过 `tools.allow` 选用；自己的程序可作为独立工具包发布，通过精确版本供多个模块引用。参见 [工具管理与授权](docs/TOOLS.md) 和 [独立工具命令行](docs/TOOLS-CLI.md)。
+无需修改插件源码。已有 DSH 工具用插件配置 `hostTools` 显式登记，再让指定 Agent 通过 `tools.allow` 选用；自己的程序可作为独立工具包发布，通过精确版本供多个模块引用。参见 [工具管理与授权](docs/TOOLS.md) 和 [独立工具命令行](docs/TOOLS-CLI.md)。领域策略可通过独立安装的扩展插件注册到 `slotAgents.capabilities`；Slot Agents 核心不定义该领域的权限词汇，只负责调用级编译、工具交集、预检与执行前拦截。参见 [能力策略扩展](docs/CAPABILITY-POLICIES.md)。
 
 **兼容性变化**：`readOnly: true` 不再允许执行 Skill、Module 或独立工具包中的脚本，包括仅声称自己只读的脚本。只读要求会传给子调用。不要通过取消只读来运行未审查的代码。
 

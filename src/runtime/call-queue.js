@@ -74,7 +74,8 @@ export class CallQueue {
         objective: typeof objective === 'string' && objective.trim() ? objective : call.objective,
         inputs: inputs && typeof inputs === 'object' && !Array.isArray(inputs) ? clone(inputs) : clone(call.inputs),
         constraints: Array.isArray(constraints) ? clone(constraints) : clone(call.constraints),
-        acceptance: Array.isArray(acceptance) ? clone(acceptance) : clone(call.acceptanceCriteria), createdAt: Date.now() };
+        acceptance: Array.isArray(acceptance) ? clone(acceptance) : clone(call.acceptanceCriteria),
+        ...(call.authorization ? { authorization: clone(call.authorization) } : {}), createdAt: Date.now() };
       call.promotion.instanceId = next.id;
       root.context?.link('instance', next.id, taskIds);
       await this.ports.save(root);
@@ -103,7 +104,8 @@ export class CallQueue {
         // to `call` again.
         const callOnlyInputs = Object.fromEntries(Object.entries(pending.inputs).filter(([name]) => instance.module.interface.inputs[name]?.binding !== 'instance'));
         const created = await this.ports.call(root, root.coordinator, { instanceId: instance.id, objective: pending.objective,
-          inputs: callOnlyInputs, constraints: pending.constraints, acceptance: pending.acceptance, taskIds: pending.taskIds });
+          inputs: callOnlyInputs, constraints: pending.constraints, acceptance: pending.acceptance, taskIds: pending.taskIds,
+          ...(pending.authorization ? { authorization: pending.authorization } : {}) });
         delete instance.startingPendingCall;
         createdCallId = created.callId;
         delete instance.pendingCall;

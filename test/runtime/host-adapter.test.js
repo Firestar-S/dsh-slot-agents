@@ -430,7 +430,7 @@ test('own-scope subagent installed by created listener fails closed AFTER setup 
   await adapter.dispose();
 });
 
-test('the native root tolerates a late foreign tool while roles still quarantine', async () => {
+test('the native root tolerates a late foreign tool while roles still quarantine dangerous delegation', async () => {
   const h = harness(), adapter = new HostAdapter(h.ctx, { onError: error => h.calls.reports.push(error.message) });
   const agent = h.makeAgent('root-session', 'slot-agents-worker');
   const row = await adapter.setupExisting(agent, { role: 'Coordinator', prompt: 'Coordinator prompt.',
@@ -443,11 +443,27 @@ test('the native root tolerates a late foreign tool while roles still quarantine
   assert.deepEqual(row.foreignTools, ['argon_inspect']);
   assert.deepEqual(await execute(row, 'flow_tasks'), { ok: true });
   await assert.rejects(execute(row, 'argon_inspect'), /not allowed/);
-  // The same event on a role row is still a privilege-boundary failure.
+  // A dangerous delegation capability on a role is still a boundary failure.
   const role = await adapter.createRole(opts(h, 'Supervisor'));
   role.agent.ctx.tools.register(tool('subagent'));
   assert.equal(role.ready, false);
   await assert.rejects(execute(role, 'submit_Supervisor'), /quarantined/);
+  await adapter.dispose();
+});
+
+test('a non-delegation Host tool attached to a role after creation is denied without quarantining the role', async () => {
+  const h = harness(), adapter = new HostAdapter(h.ctx, { onError: error => h.calls.reports.push(error.message) });
+  const role = await adapter.createRole(opts(h, 'Supervisor'));
+  // DSH 0.3.0-rc.4 can auto-attach cua_run_code asynchronously after the role
+  // session was composed. Public restrict cannot remove an own-scope plugin
+  // tool, but it is outside our expected set and the Host guard denies it.
+  role.agent.ctx.tools.register(tool('cua_run_code'));
+  assert.equal(role.ready, true);
+  assert.equal(role.error, undefined);
+  assert.deepEqual(role.foreignTools, ['cua_run_code']);
+  assert.equal(h.calls.reports.length, 0, 'harmless presentation drift must not quarantine every role');
+  await assert.rejects(execute(role, 'cua_run_code'), /not allowed for role Supervisor/);
+  assert.deepEqual(await execute(role, 'submit_Supervisor'), { ok: true });
   await adapter.dispose();
 });
 
@@ -746,5 +762,18 @@ test('root Coordinator can ask users but delegates all file tools to subordinate
   for (const name of ['read', 'glob', 'grep', 'bash', 'subagent']) {
     await assert.rejects(h.rootAgent.ctx.tools.execute({ agent: h.rootAgent, name, arguments: {} }), /delegate file work to subordinate roles/);
   }
+  await adapter.dispose();
+});
+
+test('a guard exception keeps its underlying cause while remaining fail-closed', async () => {
+  const h = harness(), adapter = new HostAdapter(h.ctx);
+  const row = await adapter.createRole(opts(h, 'Agent', {
+    nativeTools: ['read'],
+    assignment: { approved: true, status: 'executing' },
+    canExecute() { throw new Error('policy runtime unavailable at lookup'); },
+  }));
+  const reason = adapter._denial(row, { agent: row.agent, name: 'read' });
+  assert.match(reason, /^Host runtime authorization failed: policy runtime unavailable at lookup$/);
+  await assert.rejects(execute(row, 'read'), /Host runtime authorization failed: policy runtime unavailable/);
   await adapter.dispose();
 });

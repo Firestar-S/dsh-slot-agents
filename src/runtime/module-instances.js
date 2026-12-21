@@ -4,6 +4,7 @@ import { normalizeModuleSpec, normalizeExactRef } from '../module/spec.js';
 import { CALL_TERMINAL } from '../core/taxonomy.js';
 import { normalizeBindings } from '../module/ports.js';
 import { assignmentOperation } from './assignment-types.js';
+import { normalizeAuthorization } from './capability-policies.js';
 
 
 const MAX_QUEUED_CALLS = 32;
@@ -32,7 +33,8 @@ const sortedIds = ids => [...ids].sort();
 const contractHash = call => sha256({ instanceId: call.instanceId, callId: call.id, moduleRef: call.moduleRef,
   definitionHash: call.definitionHash, bindingsHash: call.bindingsHash, objective: call.objective, inputs: call.inputs,
   constraints: call.constraints, acceptance: call.acceptanceCriteria, outputContract: call.outputContract,
-  ...(call.readOnly ? { readOnly: true } : {}) });
+  ...(call.readOnly ? { readOnly: true } : {}),
+  ...(call.authorization && Object.keys(call.authorization).length ? { authorization: call.authorization } : {}) });
 function callInputs(instance, inputs) {
   assert(inputs && typeof inputs === 'object' && !Array.isArray(inputs), 'Invalid call inputs');
   const callOnly = {};
@@ -99,6 +101,12 @@ export class ModuleInstances {
         assert(Array.isArray(instance.pendingCall.taskIds) && instance.pendingCall.taskIds.every(value => typeof value === 'string'), 'pendingCall.taskIds must be strings');
         strings(instance.pendingCall.constraints, 'pendingCall.constraints');
         strings(instance.pendingCall.acceptance, 'pendingCall.acceptance');
+        if (instance.pendingCall.authorization !== undefined) {
+          let authorization;
+          try { authorization = normalizeAuthorization(instance.pendingCall.authorization); }
+          catch (error) { throw new Error(`Invalid pending call authorization: ${error.message}`); }
+          assert(Object.keys(authorization).length > 0 && equal(authorization, instance.pendingCall.authorization), 'Invalid pending call authorization');
+        }
         callInputs(instance, instance.pendingCall.inputs);
       }
       if (instance.status === 'retired') {
@@ -216,6 +224,12 @@ export class ModuleInstances {
         assert(typeof call.acceptanceReason === 'string', 'Invalid output acceptance reason');
         if (call.acceptance === 'rejected') string(call.acceptanceReason, 'rejection reason');
       } else assert(call.acceptedAt === undefined && call.acceptanceReason === undefined, 'Pending output cannot have acceptance metadata');
+      if (call.authorization !== undefined) {
+        let authorization;
+        try { authorization = normalizeAuthorization(call.authorization); }
+        catch (error) { throw new Error(`Invalid call authorization: ${error.message}`); }
+        assert(Object.keys(authorization).length > 0 && equal(authorization, call.authorization), 'Invalid call authorization');
+      }
     }
     const callsById = new Map(calls.map(call => [call.id, call]));
     for (const call of calls) if (call.parentCallId !== null) {
@@ -269,7 +283,7 @@ export class ModuleInstances {
     this.record.moduleInstances.push(instance);
     return clone(instance);
   }
-  beginCall(instanceId, ownerId, { objective, inputs = {}, constraints = [], acceptance = [], parentCallId = null, readOnly = false } = {}) {
+  beginCall(instanceId, ownerId, { objective, inputs = {}, constraints = [], acceptance = [], parentCallId = null, readOnly = false, authorization = {} } = {}) {
     const instance = this.instance(instanceId, ownerId);
     if (instance.status === 'retired') throw new Error('Instance is retired');
     const activeCallIds = instance.activeCallIds, queuedCallIds = queueOf(instance);
@@ -283,6 +297,7 @@ export class ModuleInstances {
     if (!startsNow && queuedCallIds.length >= MAX_QUEUED_CALLS) throw new Error(`Instance call queue is full (${MAX_QUEUED_CALLS})`);
     string(objective, 'objective');
     assert(typeof readOnly === 'boolean', 'readOnly must be boolean');
+    authorization = normalizeAuthorization(authorization);
     for (const [key, value] of Object.entries({ constraints, acceptance })) if (!Array.isArray(value) || value.some(item => typeof item !== 'string')) throw new TypeError(`${key} must be strings`);
     const normalized = normalizeBindings(instance.module.interface.inputs, inputs, { binding: 'call', instanceBindings: instance.bindings });
     nullableString(parentCallId, 'parentCallId');
@@ -298,6 +313,7 @@ export class ModuleInstances {
       id: callId, instanceId, ownerId: instance.ownerId, parentCallId, objective, inputs: normalized,
       constraints: clone(constraints), acceptanceCriteria: clone(acceptance), outputContract: clone(instance.module.interface.outputs),
       ...(readOnly ? { readOnly: true } : {}),
+      ...(Object.keys(authorization).length ? { authorization: clone(authorization) } : {}),
       moduleRef: clone(instance.moduleRef), definitionHash: instance.definitionHash, bindingsHash: instance.bindingsHash,
       status: startsNow ? 'validating' : 'queued', acceptance: 'pending', taskId: null, assignments: [], createdAt,
       ...(startsNow ? {} : { queuedAt: createdAt }),

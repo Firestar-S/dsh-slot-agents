@@ -34,7 +34,7 @@ export class CallService {
     }
   }
   /** Validation-only call preparation. Never creates a call, task or delivery. */
-  async prepareCall(root, member, { instanceId, objective, inputs = {}, constraints = [], acceptance = [], taskIds, readOnly = false }) {
+  async prepareCall(root, member, { instanceId, objective, inputs = {}, constraints = [], acceptance = [], taskIds, readOnly = false, authorization = {} }) {
     if (typeof readOnly !== 'boolean') throw new Error('call_module readOnly must be boolean');
     const ownerId = this.ports.owner(root, member), instance = root.registry.instance(instanceId, ownerId);
     if (instance.pendingCall && !instance.startingPendingCall) {
@@ -57,6 +57,10 @@ export class CallService {
     const entryName = instance.module.entry, entryRole = instance.module.positions[entryName]?.role;
     const entryAgent = entryRole === ROLE.Agent;
     const supervisorPosition = Object.entries(instance.module.positions).find(([, position]) => position.role === ROLE.Supervisor)?.[0];
+    // Compile opaque domain requests before a queued/active call or ledger task
+    // exists. Unknown namespaces and malformed grants reject dispatch.
+    const compiledCapabilities = this.ports.compileCapabilities(root, { instanceId: instance.id, definitionHash: instance.definitionHash, authorization });
+    authorization = compiledCapabilities.request;
     let compositionAlias = null;
     if (member.role === ROLE.Supervisor && member.assignment?.callId) {
       const parent = root.registry.callRecord(member.assignment.callId);
@@ -68,12 +72,12 @@ export class CallService {
         if (parent.composition.calls[compositionAlias]) throw new Error('Composition call selection is already fixed');
       }
     }
-    const projected = await this.ports.projectInputs(root, instance.module, entryAgent ? entryName : supervisorPosition, selectedInputs, instance.id, readOnly);
-    return { ownerId, instance, objective, inputs, constraints, acceptance, taskIds, readOnly, entryAgent, projected, compositionAlias };
+    const projected = await this.ports.projectInputs(root, instance.module, entryAgent ? entryName : supervisorPosition, selectedInputs, instance.id, readOnly, { readOnly, authorization });
+    return { ownerId, instance, objective, inputs, constraints, acceptance, taskIds, readOnly, authorization, entryAgent, projected, compositionAlias };
   }
   async commitCall(root, member, prepared) {
-    const { ownerId, instance, objective, inputs, constraints, acceptance, taskIds, readOnly, entryAgent, projected, compositionAlias } = prepared;
-    const call = root.registry.beginCall(instance.id, ownerId, { objective, inputs, constraints, acceptance, parentCallId: member.assignment?.callId ?? null, readOnly });
+    const { ownerId, instance, objective, inputs, constraints, acceptance, taskIds, readOnly, authorization, entryAgent, projected, compositionAlias } = prepared;
+    const call = root.registry.beginCall(instance.id, ownerId, { objective, inputs, constraints, acceptance, parentCallId: member.assignment?.callId ?? null, readOnly, authorization });
     root.context?.link('call', call.id, this.ports.linkTargets(root, member, taskIds));
     const task = await this.ports.task(root, ownerId, entryAgent ? ROLE.Agent : ROLE.Supervisor, objective, { instanceId: instance.id, callId: call.id, contractHash: call.contractHash,
       definitionHash: instance.definitionHash, moduleRef: instance.moduleRef, inputs: call.inputs, outputContract: call.outputContract }, { constraints, acceptance });

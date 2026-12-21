@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.0 - 2026-12-21
+
+- 新增 `slotAgents.capabilities` 私有扩展接口：领域以命名空间拥有自己的授权词汇和受管工具；核心只做工具集合交集与调用拦截，不内置 Updream 或其他领域字段。
+- `call_module` / `call_children` 支持随调用持久化的不透明 `authorization`。未知扩展、无效请求/授权和抛出异常均明确失败关闭；受管工具在投影、审阅工单、实际挂载和 Host guard 使用同一有效能力集合。
+- 新增 Coordinator 只读工具 `preview_capabilities`，在派发前报告每个岗位的可用工具及拒绝原因。`readOnly` 保留为旧的保守离线基线，不扩展成通用领域枚举；被其过滤的工具现在明确报告 `LEGACY_READ_ONLY_FILTERED`。
+- Host 授权 guard 不再吞掉底层异常文本；`list_active_tasks` 同时报告根级暂停/用户暂停，并在根暂停时令任务的 `dispatchAllowed` 为 false。
+- 兼容 DSH 0.3.0-rc.4 GUI 在角色创建后异步挂载 `cua_run_code` 的行为：非委派类外来工具保持在预期集合之外并由 Host guard 拒绝，不再因此隔离所有角色、导致首次实例化失败；通用委派工具仍立即失败关闭。
+- 修复 Windows 下包目录创建只按 `/` 切分导致嵌套 module/skill 发布失败的问题。
+- 新增自动化测试覆盖两个互不相关命名空间的能力组合、预检、实际 guard、错误详情和根暂停可见性。
+
 ## 0.7.1 - 2026-12-20
 
 - 统一 npm 包、运行时和中英文安装说明的版本号，便于区分早期 0.7.0 开发副本。与 GitHub v0.7.0 正式版相比没有新增行为变更。

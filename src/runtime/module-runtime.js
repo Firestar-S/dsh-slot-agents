@@ -43,8 +43,9 @@ import { ModuleMonitor } from './module-monitor.js';
 import { ModuleAuthoring } from '../module/authoring.js';
 import { resolveHandle } from './module-peers.js';
 import { submissionToolsFor, terminalToolFor } from './handoff-policy.js';
+import { CapabilityPolicies, formatCapabilityDenial, normalizeAuthorization } from './capability-policies.js';
 
-export const MODULE_RUNTIME_VERSION = '0.7.1';
+export const MODULE_RUNTIME_VERSION = '0.8.0';
 const uid = prefix => `${prefix}-${randomUUID()}`;
 const token = task => ({ revision: task.revision, hash: task.hash });
 // A turn that keeps retrying the same failing tool makes no progress. Five
@@ -58,9 +59,11 @@ const terminalCalls = CALL_TERMINAL;
 const taskDefinition = (target, objective, context, { constraints = [], acceptance = [] } = {}) => ({ target: { role: target }, objective, context, constraints, acceptance });
 /** Composition root and compatibility facade for serialized module operations. */
 export class ModuleRuntime {
-  constructor(ctx, { adapter, roots, library, toolRegistry = defaultToolRegistry } = {}) {
+  constructor(ctx, { adapter, roots, library, toolRegistry = defaultToolRegistry, capabilityPolicies = new CapabilityPolicies() } = {}) {
     this.ctx = ctx; this.rootFactory = roots;
     this.toolRegistry = toolRegistry;
+    this.capabilityPolicies = capabilityPolicies;
+    this.capabilityPolicies.onChange = () => this.refreshCapabilityScopes();
     this.adapter = adapter ?? new HostAdapter(ctx, { lifecycleOwnedByRuntime: true, toolRegistry });
     this.libraryFactory = library ?? (workspace => new AssetLibrary({ workspace }));
     this.roots = new Map(); this.members = new Map(); this.queues = new Map(); this.operations = new Set();
@@ -105,6 +108,7 @@ export class ModuleRuntime {
       reviewGate: (...args) => this.reviewGate(...args),
       startCall: (...args) => this.startCall(...args),
       startEntryCall: (...args) => this.startEntryCall(...args),
+      compileCapabilities: (...args) => this.compileCapabilities(...args),
     });
     const root = id => this.root(id);
     const serial = (id, run) => this.serial(id, run);
@@ -121,6 +125,7 @@ export class ModuleRuntime {
     // replace individual facade methods without rebuilding the service graph.
     this.planner = new WorkPlanner({
       assignmentSeat: (...args) => this.assignmentSeat(...args),
+      capabilityToolCeiling: (...args) => this.capabilityToolCeiling(...args),
       childResultRefs: (...args) => this.childResultRefs(...args),
       discardPendingWork: (...args) => this.discardPendingWork(...args),
       enqueue,
@@ -448,7 +453,7 @@ export class ModuleRuntime {
       }),
       tools: [...this.toolsFor(root, member), ...(member.packageTools ?? [])],
       assignment: () => member.assignment ? { ...member.assignment, approved: true, status: member.role === ROLE.Agent ? 'executing' : 'assigned' } : null,
-      canExecute: (name, exec) => this.authorized(root, member, name, exec) ? true : this.denialExplanation(root, member, name) };
+      canExecute: (name, exec) => this.authorized(root, member, name, exec) ? true : this.denialExplanation(root, member, name, exec) };
   }
   authorized(root, member, name, exec) {
     if (exec.signal?.aborted || exec.agent !== member.row?.agent) return false;
@@ -473,6 +478,7 @@ export class ModuleRuntime {
       const call = root.registry.callRecord(a.callId);
       if (call?.readOnly && (member.packageTools?.some(tool => tool.name === name) ||
         (this.toolRegistry.has(name) && !this.toolRegistry.isReadOnly(name)))) return false;
+      if (call && member.role === ROLE.Agent && this.capabilityDenial(root, member, name, exec)?.allowed === false) return false;
       if (!root.registry.instance(call.instanceId).activeCallIds.includes(call.id) || !['validating', 'running', 'waiting-request', 'paused'].includes(call.status)) return false;
       if (call.status === 'paused' && !['submit_result', 'submit_report', 'submit_request', 'inspect_assignment'].includes(name)) return false;
     }
@@ -498,7 +504,7 @@ export class ModuleRuntime {
     return MODULE_ROLE_TOOLS[member.role].includes(name);
   }
   /** Human/model-readable denial instead of the opaque Host sentence. */
-  denialExplanation(root, member, name) {
+  denialExplanation(root, member, name, exec = {}) {
     if (member.submitted) return `Unauthorized: TURN_ALREADY_HANDED_OFF: "${name}" was not executed because this turn already ended with a terminal handoff. Wait for the pending result (Clerk report, instance-ready or workResult) and continue in the next turn.`;
     if (root.record.paused) return `Unauthorized: ROOT_PAUSED: ${root.record.pauseReason ?? 'explicit recovery required'}`;
     if (member.submissionOnly) {
@@ -511,6 +517,10 @@ export class ModuleRuntime {
     if (member.role === ROLE.Agent && (this.toolRegistry.has(name) || member.packageTools?.some(tool => tool.name === name))) {
       const call = member.assignment.callId ? root.registry.callRecord(member.assignment.callId) : null;
       if (call?.readOnly && !this.toolRegistry.isReadOnly(name)) return `Unauthorized: READ_ONLY_CALL: "${name}" is not available in a read-only call; use only granted read-only host tools.`;
+      if (call) {
+        const policy = formatCapabilityDenial(this.capabilityDenial(root, member, name, exec));
+        if (policy) return policy;
+      }
       if (member.assignment.purpose === 'call') {
         return `Unauthorized: ENTRY_TOOL_NOT_GRANTED: "${name}" is not declared by the entry position's tool allow-list.`;
       }
@@ -525,7 +535,7 @@ export class ModuleRuntime {
       const spec = MODULE_TOOL_CONTRACTS[name];
       return { name, ...spec, output: { schema: {}, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }] },
         execute: (args, exec) => this.serial(root.id, async () => {
-          if (!this.authorized(root, member, name, exec)) throw new Error(this.denialExplanation(root, member, name));
+          if (!this.authorized(root, member, name, exec)) throw new Error(this.denialExplanation(root, member, name, exec));
           validatePortValue({ type: 'object', schema: spec.parameters }, args, `${name} arguments`);
           // A complete but oversized handoff is rejected before it is counted as
           // an executed action, so the model can compact the payload and retry
@@ -600,7 +610,8 @@ export class ModuleRuntime {
     const paused = Boolean(task.control?.pausedAt);
     const cancelled = Boolean(task.control?.cancelledAt);
     const status = cancelled ? 'cancelled' : paused ? 'paused' : !calls.length || openCalls ? 'active' : awaitingAcceptance ? 'awaiting-acceptance' : 'complete';
-    return { ...task, status, paused, cancelled, dispatchAllowed: !paused && !cancelled, calls: calls.length, openCalls, awaitingAcceptance };
+    return { ...task, status, paused, cancelled, dispatchAllowed: !paused && !cancelled && !root.record.paused && root.record.userPaused !== true,
+      calls: calls.length, openCalls, awaitingAcceptance };
   }
   admit(root, run, taskIds) { return this.assertRoutingAdmitted(root, taskIds).then(() => run()); }
   /** New user tasks and new dispatch stop at the ceiling; archive and the
@@ -747,13 +758,52 @@ export class ModuleRuntime {
     });
     member.inputProjection = { inputs: projection.inputs, context: [...projection.context, ...(member.capabilityContext ?? [])] };
   }
+  /**
+   * Compile a call's opaque, namespaced authorization once per registry revision.
+   * Compiled grants live only in memory; a restored runtime recompiles the
+   * persisted request against the extensions installed at that time.
+   */
+  compiledCapabilities(root, call) {
+    const authorization = call.authorization ?? {};
+    const cache = root.capabilityCache ??= new Map();
+    const hit = cache.get(call.id);
+    if (hit && hit.revision === this.capabilityPolicies.revision && hit.signature === canonical(authorization)) return hit;
+    const entry = { revision: this.capabilityPolicies.revision, signature: canonical(authorization) };
+    try {
+      entry.compiled = this.capabilityPolicies.compile(authorization, { rootId: root.id, instanceId: call.instanceId,
+        callId: call.id, definitionHash: call.definitionHash, parentCallId: call.parentCallId });
+    } catch (error) { entry.error = error; }
+    cache.set(call.id, entry);
+    return entry;
+  }
+
+  /** Used before a call exists; never silently ignores an unknown namespace. */
+  compileCapabilities(root, descriptor) {
+    return this.capabilityPolicies.compile(normalizeAuthorization(descriptor.authorization), { rootId: root.id,
+      instanceId: descriptor.instanceId, callId: descriptor.callId ?? null, definitionHash: descriptor.definitionHash });
+  }
+
+  /**
+   * The complete visibility ceiling for one Agent: role declaration ∩ live
+   * registered tools ∩ legacy offline profile ∩ every registered domain policy.
+   * Package scripts are added separately and remain denied under readOnly.
+   */
+  capabilityToolCeiling(root, member, call) {
+    if (member.role !== ROLE.Agent || !call) return [];
+    const spec = this.memberSpec(root, member);
+    const declared = (spec?.tools?.allow ?? []).filter(name => this.toolRegistry.has(name) && !(spec?.tools?.deny ?? []).includes(name)
+      && (!call.readOnly || this.toolRegistry.isReadOnly(name)));
+    const compiled = this.compiledCapabilities(root, call);
+    if (compiled.error) return [];
+    if (!this.capabilityPolicies.list().length) return declared;
+    return declared.filter(name => this.capabilityPolicies.allows(compiled.compiled, name).allowed);
+  }
+
   /** Host tool scope intersects the live registry, seat, call and reviewed
    * order. Package scripts are separately denied in authorized() on readOnly. */
   nativeToolScope(root, member, call) {
     if (member.role !== ROLE.Agent || !call) return [];
-    const spec = this.memberSpec(root, member);
-    const ceiling = (spec?.tools?.allow ?? []).filter(name => this.toolRegistry.has(name) && !(spec?.tools?.deny ?? []).includes(name)
-      && (!call.readOnly || this.toolRegistry.isReadOnly(name)));
+    const ceiling = this.capabilityToolCeiling(root, member, call);
     const work = (call.assignments ?? []).find(assignment => assignment.operation === 'work' && assignment.workerId === member.id
       && ['planned', 'working', 'awaiting-work'].includes(assignment.status));
     if (work?.taskId) {
@@ -763,9 +813,89 @@ export class ModuleRuntime {
     return ceiling;
   }
 
+  /** A governed tool must pass its owning domain policy at the Host guard. */
+  capabilityDenial(root, member, name, exec = {}) {
+    if (member.role !== ROLE.Agent || !this.capabilityPolicies.owner(name)) return null;
+    const callId = member.assignment?.callId;
+    if (!callId) return { allowed: false, code: 'CAPABILITY_GRANT_MISSING', reason: `Tool "${name}" is governed by capability policy ${this.capabilityPolicies.owner(name).id} and requires an active call grant.` };
+    let call;
+    try { call = root.registry.callRecord(callId); }
+    catch (error) { return { allowed: false, code: 'CAPABILITY_POLICY_ERROR', reason: error.message }; }
+    const compiled = this.compiledCapabilities(root, call);
+    if (compiled.error) return { allowed: false, code: compiled.error.code ?? 'CAPABILITY_POLICY_ERROR', reason: compiled.error.message };
+    let args = {};
+    try { args = clone(exec.arguments ?? {}); }
+    catch { return { allowed: false, code: 'CAPABILITY_AUTHORIZATION_INVALID', reason: 'Tool arguments are not JSON-serializable; the governed tool was not run.' }; }
+    return this.capabilityPolicies.evaluate(compiled.compiled, name, { rootId: root.id, instanceId: call.instanceId, callId: call.id,
+      memberId: member.id, position: member.position ?? null, role: member.role, taskId: member.assignment?.taskId ?? null, args });
+  }
+
+  /** Coordinator-facing, side-effect-free effective visibility report. */
+  previewCapabilities(root, member, args = {}) {
+    if (member.role !== ROLE.Coordinator) throw new Error('Only the Coordinator may preview capability visibility');
+    if (args.readOnly !== undefined && typeof args.readOnly !== 'boolean') throw new Error('preview_capabilities readOnly must be boolean');
+    const instance = root.registry.instance(args.instanceId, this.owner(root, member));
+    const readOnly = args.readOnly === true;
+    const authorization = normalizeAuthorization(args.authorization);
+    let compiled, failure;
+    try {
+      compiled = this.capabilityPolicies.compile(authorization, { rootId: root.id, instanceId: instance.id,
+        definitionHash: instance.definitionHash, preview: true });
+    } catch (error) {
+      failure = { code: error.code ?? 'CAPABILITY_POLICY_ERROR', message: error.message, ...(error.details ? { details: error.details } : {}) };
+    }
+    const seats = [];
+    for (const [position, spec] of Object.entries(instance.module.positions)) {
+      if (spec.role !== ROLE.Agent) continue;
+      const hidden = [], eligible = [], unregistered = [];
+      for (const name of spec.tools?.allow ?? []) {
+        if (spec.tools?.deny?.includes(name)) { hidden.push({ tool: name, code: 'TOOL_DENIED_BY_POSITION', reason: 'The position tool deny-list wins.' }); continue; }
+        if (!this.toolRegistry.has(name)) { unregistered.push(name); continue; }
+        if (readOnly && !this.toolRegistry.isReadOnly(name)) {
+          hidden.push({ tool: name, code: 'LEGACY_READ_ONLY_FILTERED', reason: 'The legacy readOnly profile excludes registered tools with effects other than read/read-media.', remedy: 'Use a domain authorization profile for query-capable tools; readOnly is the offline baseline.' });
+          continue;
+        }
+        const policy = this.capabilityPolicies.owner(name);
+        if (policy) {
+          if (failure) { hidden.push({ tool: name, code: failure.code, reason: failure.message, source: policy.id }); continue; }
+          const decision = this.capabilityPolicies.allows(compiled, name);
+          if (!decision.allowed) { hidden.push({ tool: name, code: decision.code, reason: decision.reason, source: policy.id }); continue; }
+        }
+        eligible.push(name);
+      }
+      seats.push({ position, declared: [...(spec.tools?.allow ?? [])], eligible, hidden, ...(unregistered.length ? { unregistered } : {}) });
+    }
+    return {
+      ok: !failure, instanceId: instance.id, definitionHash: instance.definitionHash, readOnly,
+      authorization: { supplied: Object.keys(authorization), policies: compiled?.summaries ?? this.capabilityPolicies.list().map(policy => ({ id: policy.id, version: policy.version, status: failure ? 'error' : 'ready' })) },
+      ...(failure ? { error: failure } : {}), seats, nativeOnly: true,
+      note: 'Static visibility ceiling for declared native Host tools, computed from the same rules used to mount and guard tools. Package tools, executionTools review narrowing and argument-dependent policy checks are applied when an assignment actually runs.',
+    };
+  }
+
   async applyNativeToolScope(root, member, call) {
     if (member?.role !== ROLE.Agent || !member.row || typeof this.adapter.setNativeTools !== 'function') return;
     await this.adapter.setNativeTools(member.row, this.nativeToolScope(root, member, call));
+  }
+  /** Extension installation/removal is a capability-surface change for active
+   * Agents too. Coalesce synchronous registration and re-mount the computed
+   * ceiling; the independent Host guard already fails closed in the meantime. */
+  refreshCapabilityScopes() {
+    if (this.capabilityRefreshPending) return;
+    this.capabilityRefreshPending = true;
+    queueMicrotask(async () => {
+      this.capabilityRefreshPending = false;
+      if (this.closed) return;
+      for (const member of this.members.values()) {
+        if (member.role !== ROLE.Agent || !member.row || !member.assignment?.callId || member.rootId === undefined) continue;
+        try {
+          const root = this.roots.get(String(member.rootId));
+          if (root) await this.applyNativeToolScope(root, member, root.registry.callRecord(member.assignment.callId));
+        } catch (error) {
+          console.error('[slot-agents module] capability scope refresh failed', error);
+        }
+      }
+    });
   }
 
   send(root, recipient, senderId, value) {
@@ -1037,7 +1167,7 @@ export class ModuleRuntime {
   }
   call(...args) { return this.calls.call(...args); }
   callChildren(...args) { return this.calls.callChildren(...args); }
-  async projectInputs(root, module, positionName, inputs, instanceId, readOnly = false) {
+  async projectInputs(root, module, positionName, inputs, instanceId, readOnly = false, policyCall = null) {
     const projected = await projectPositionInputs(module, positionName, inputs, {
       resolve: (type, ref) => root.library.resolve(type === 'document' ? 'documents' : type === 'skill' ? 'skills' : 'modules', ref),
     });
@@ -1055,7 +1185,17 @@ export class ModuleRuntime {
       }
       return [...seen.values()];
     };
-    const visible = spec => (spec.tools?.allow ?? []).filter(name => !readOnly || this.toolRegistry.isReadOnly(name));
+    let compiled, policyUnavailable = false;
+    if (this.capabilityPolicies.list().length) {
+      try {
+        const source = policyCall ?? { readOnly, authorization: {} };
+        compiled = source.id ? this.compiledCapabilities(root, source).compiled : this.capabilityPolicies.compile(source.authorization ?? {}, {
+          rootId: root.id, instanceId: instanceId ?? null, preview: true,
+        });
+      } catch { policyUnavailable = true; }
+    }
+    const visible = spec => (spec.tools?.allow ?? []).filter(name => (!readOnly || this.toolRegistry.isReadOnly(name))
+      && (!this.capabilityPolicies.owner(name) || (!policyUnavailable && Boolean(compiled) && this.capabilityPolicies.allows(compiled, name).allowed)));
     const positions = module.positions[positionName]?.role === ROLE.Supervisor
       ? Object.entries(module.positions).map(([name, spec]) => ({
         name, role: spec.role, context: spec.context ?? '',
@@ -1094,7 +1234,7 @@ export class ModuleRuntime {
   }
   async callProjection(root, callId, positionName) {
     const call = root.registry.callRecord(callId), instance = root.registry.instance(call.instanceId);
-    const projection = await this.projectInputs(root, instance.module, positionName, call.inputs, call.instanceId, call.readOnly);
+    const projection = await this.projectInputs(root, instance.module, positionName, call.inputs, call.instanceId, call.readOnly, call);
     if (instance.module.positions[positionName]?.role === ROLE.Supervisor) {
       projection.governance = this.supervisorRoster(root, instance.id, call.readOnly);
     }
@@ -1279,6 +1419,7 @@ export class ModuleRuntime {
   async executeTool(root, member, name, args, exec) {
     return dispatchTool({
       ownerId: this.owner(root, member),
+      previewCapabilities: (root, member, args) => this.previewCapabilities(root, member, args),
       taskStatus: task => this.taskStatus(root, task),
       getMember: id => this.members.get(id),
       boundPeer: (handle, op) => this.boundPeer(root, member, handle, op),

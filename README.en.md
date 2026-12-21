@@ -12,10 +12,10 @@ Target: DSH `0.3.0-rc.2` with Node.js `24.22.3` or later, subject to DSH’s own
 
 ```sh
 # From a downloaded release archive
-dsh plugin --profile demo add ./dsh-slot-agents-0.7.1.tgz
+dsh plugin --profile demo add ./dsh-slot-agents-0.8.0.tgz
 
 # From npm
-dsh plugin --profile demo add dsh-slot-agents@0.7.1
+dsh plugin --profile demo add dsh-slot-agents@0.8.0
 
 # From a local checkout
 dsh plugin --profile demo add /absolute/path/to/dsh-slot-agents
