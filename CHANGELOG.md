@@ -7,6 +7,7 @@
 - 新增 Coordinator 只读工具 `preview_capabilities`，在派发前报告每个岗位的可用工具及拒绝原因。`readOnly` 保留为旧的保守离线基线，不扩展成通用领域枚举；被其过滤的工具现在明确报告 `LEGACY_READ_ONLY_FILTERED`。
 - Host 授权 guard 不再吞掉底层异常文本；`list_active_tasks` 同时报告根级暂停/用户暂停，并在根暂停时令任务的 `dispatchAllowed` 为 false。
 - 兼容 DSH 0.3.0-rc.4 GUI 在角色创建后异步挂载 `cua_run_code` 的行为：非委派类外来工具保持在预期集合之外并由 Host guard 拒绝，不再因此隔离所有角色、导致首次实例化失败；通用委派工具仍立即失败关闭。
+- 可写宿主工具的运行时检查改用 DSH `sandboxPolicy.resolve({ session }).mode` 读取有效沙箱模式。DSH 0.3.0-rc.4 给角色固定 `approval:never` 后，展示用 `permissionPresets.current()` 会派生为不可解析的 `custom`；现在仍严格执行 workspace-write/danger-full-access 要求，不再把有效写权限误报为 `unknown preset "custom"`。
 - 修复 Windows 下包目录创建只按 `/` 切分导致嵌套 module/skill 发布失败的问题。
 - 新增自动化测试覆盖两个互不相关命名空间的能力组合、预检、实际 guard、错误详情和根暂停可见性。
 - 测试套件补齐 Windows 可移植性：前端源码测试先统一 CRLF/LF 再剥离 ESM 导入；路径断言按平台规范化；目录别名测试使用无需特权的 junction；仅在没有 Developer Mode/符号链接权限时跳过 4 个真正的文件符号链接用例，并保留 POSIX 上的原断言。Windows 完整测试从 339 项基线失败收敛为 0 失败。

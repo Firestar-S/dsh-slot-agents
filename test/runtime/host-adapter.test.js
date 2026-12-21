@@ -467,6 +467,21 @@ test('a non-delegation Host tool attached to a role after creation is denied wit
   await adapter.dispose();
 });
 
+test('writable Host tool checks use the effective sandboxPolicy mode when the child preset derives to custom', async () => {
+  const h = harness(), adapter = new HostAdapter(h.ctx);
+  h.globals.set('image_generate', tool('image_generate'));
+  let mode = 'workspace-write';
+  h.ctx.sandboxPolicy = { resolve({ session }) { assert.ok(session); return { mode }; } };
+  const row = await adapter.createRole(opts(h, 'Agent', { nativeTools: ['image_generate'], assignment: { approved: true, status: 'executing' } }));
+  // DSH pins approval:never on a role, after which the permission preset
+  // projection derives its display-only "custom" value for this child.
+  row.agent.session.permission = 'custom';
+  assert.equal(adapter._denial(row, { agent: row.agent, name: 'image_generate', arguments: {} }), undefined);
+  mode = 'read-only';
+  assert.match(adapter._denial(row, { agent: row.agent, name: 'image_generate', arguments: {} }), /requires writable root and Agent sessions/);
+  await adapter.dispose();
+});
+
 test('a canExecute reason string is surfaced instead of the generic denial', async () => {
   const h = harness(), adapter = new HostAdapter(h.ctx);
   const row = await adapter.createRole(opts(h, 'Supervisor', { canExecute: () => '工作流已暂停：请先恢复工作流' }));

@@ -136,6 +136,29 @@ export class HostAdapter {
     return typeof row.assignment === 'function' ? row.assignment() : row.assignment;
   }
 
+  /**
+   * Resolve the effective filesystem sandbox mode, not the presentation preset.
+   * Since DSH 0.3.0-rc.4 a session's named preset can derive to the reserved
+   * display-only "custom" after a role-only approval-policy pin (for example
+   * approval:never on an Agent). `permissionPresets.resolve('custom')` throws
+   * even when the effective sandbox is perfectly valid. The sandbox policy
+   * service owns that effective mode and is the authoritative seam here.
+   */
+  _sandboxMode(session) {
+    const policy = this.ctx.get?.('sandboxPolicy') ?? this.ctx.sandboxPolicy;
+    if (policy && typeof policy.resolve === 'function') {
+      const resolved = policy.resolve({ session });
+      if (typeof resolved?.mode !== 'string') throw new Error('sandboxPolicy.resolve returned no sandbox mode');
+      return resolved.mode;
+    }
+    const permissions = this.ctx.permissionPresets;
+    const preset = permissions.current(session);
+    if (preset === 'custom') throw new Error('permission preset "custom" has no configured sandbox bundle and sandboxPolicy is unavailable');
+    const bundle = permissions.resolve(preset);
+    if (typeof bundle?.sandbox !== 'string') throw new Error(`permission preset "${preset}" returned no sandbox mode`);
+    return bundle.sandbox;
+  }
+
   _denial(row, exec) {
     if (this.closed || row.disposed || !row.ready || row.error || row.switchingTools) {
       const reason = row.error?.message ? `: ${String(row.error.message).slice(0, 300)}` : '';
@@ -164,9 +187,8 @@ export class HostAdapter {
       // built-in filesystem/shell policy in DSH; check both live bundles for
       // generation and all non-read-only configurable tools.
       if (grant && (grant.effects.includes('generate') || (grant.source === 'host' && !grant.readOnly))) {
-        const permissions = this.ctx.permissionPresets;
         for (const session of [row.options.rootAgent.session, row.agent.session]) {
-          const sandbox = permissions.resolve(permissions.current(session)).sandbox;
+          const sandbox = this._sandboxMode(session);
           if (!['workspace-write', 'danger-full-access'].includes(sandbox)) return `${exec.name} requires writable root and Agent sessions`;
         }
       }
