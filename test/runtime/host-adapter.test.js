@@ -156,6 +156,36 @@ const execute = (row, name, extra = {}) => row.agent.ctx.tools.execute({
   agent: row.agent, name, arguments: {}, signal: new AbortController().signal, ...extra,
 });
 
+test('explicit context excludes foreign schemas and optional runtime context; rejects history', async () => {
+  let events = [], active = 0;
+  const h = harness({ created(agent) {
+    agent.session.inheritedEventCount = 0;
+    agent.session.snapshotEvents = () => events;
+  } });
+  const adapter = new HostAdapter(h.ctx);
+  const strict = id => opts(h, 'Agent', { id, explicitContext: true });
+  const fresh = id => opts(h, 'Agent', { id, requireFreshSession: true });
+  await adapter.createRole(fresh('ordinary'));
+  events = [{ type: 'assistant/message' }];
+  await assert.rejects(adapter.createRole(fresh('not-fresh')), /empty initial history/);
+  await assert.rejects(adapter.createRole({ ...strict('snapshot'), contextSnapshot: {} }), /cannot seed/);
+  await assert.rejects(adapter.createRole(strict('unsupported')), /cannot suppress/);
+  h.ctx.agentPresets.composeFrom = child => {
+    child.systemPrompt.suppressRuntimeContext = () => { active++; return () => { active--; }; };
+  };
+  events = [{ type: 'user/message' }];
+  await assert.rejects(adapter.createRole(strict('history')), /empty initial history/);
+  events = [];
+  const row = await adapter.createRole(strict('clean'));
+  assert.equal(active, 1);
+  row.agent.ctx.tools.register(tool('SECRET'));
+  assert.equal(row.ready, false);
+  assert.match(row.error.message, /foreign tool schemas/);
+  assert.doesNotMatch(row.error.message, /SECRET/);
+  await adapter.dispose();
+  assert.equal(active, 0);
+});
+
 test('roles inherit the live root model route but explicit options win', async () => {
   const h = harness(), adapter = new HostAdapter(h.ctx);
   const route = { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'high' };

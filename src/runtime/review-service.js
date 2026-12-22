@@ -88,6 +88,10 @@ export class ReviewService {
       const position = target.module.entry;
       const role = target.module.positions[position].role;
       extra.childCallScope = { position, role, readOnly: child.readOnly === true };
+      if (child.isolation) {
+        extra.childCallScope.isolation = clone(child.isolation);
+        if (child.isolation.materials) extra.childCallScope.note = 'Only the material tool may explore these workspace paths, subject to declared read/glob/grep/read_image permissions. No unrestricted native tools.';
+      }
       if (role === ROLE.Agent) {
         entrySeat = this.ports.instanceSessions(root, target.id).find(seat => seat.role === role && seat.position === position);
         if (!entrySeat) throw new Error('Child entry Agent unavailable for review');

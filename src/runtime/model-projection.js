@@ -72,6 +72,7 @@ export function callView(call) {
     ...(call.assignments?.length ? { assignments: call.assignments.map(assignmentTrace) } : {}),
     ...((latestWorkAssignment(call)?.witnessSessionId ?? call.witnessSessionId) ? { witness: { sessionId: latestWorkAssignment(call)?.witnessSessionId ?? call.witnessSessionId, position: latestWorkAssignment(call)?.position ?? null, taskId: latestWorkAssignment(call)?.taskId ?? null } } : {}),
     ...(call.readOnly ? { readOnly: true } : {}),
+    ...(call.isolation ? { isolation: clone(call.isolation) } : {}),
     ...(call.authorization ? { authorization: clone(call.authorization) } : {}),
     ...(call.planRevisions ? { planRevisions: call.planRevisions } : {}),
     ...(call.reviewRejections ? { reviewRejections: call.reviewRejections } : {}),

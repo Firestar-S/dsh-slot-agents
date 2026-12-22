@@ -16,10 +16,10 @@
 
 ```sh
 # 从 npm 安装
-dsh plugin --profile demo add dsh-slot-agents@0.8.0
+dsh plugin --profile demo add dsh-slot-agents@0.9.0
 
 # 拿到本地安装包后，在下载目录执行
-dsh plugin --profile demo add ./dsh-slot-agents-0.8.0.tgz
+dsh plugin --profile demo add ./dsh-slot-agents-0.9.0.tgz
 
 # 开发试用：替换为本机源码目录的绝对路径
 dsh plugin --profile demo add /absolute/path/to/dsh-slot-agents
@@ -70,6 +70,29 @@ Q：多Agent协同后是否会带来缓存命中率下降的问题，导致费�
 - typed handoff、任务与调用账本、显式暂停/恢复/中止，以及不会假装成功的失败和中断处理。
 - Web 工作台：任务看板、任务详情、实例分组、内部调用明细、请求待办、资产草稿的人类批准入口。
 - 工作区资料库：module、skill、document、tool 使用不可变版本；任务运行记录与可复用资产分开保存。
+
+
+## 可选：独立首读和原始交付引用
+
+普通调用不填 `isolation`，现有 Module 无需迁移。Coordinator 用 `call_module`，Supervisor 也可在 `call_children.calls[]` 上逐项指定。仅支持 **Agent 入口**；团队需要独立审阅时请派给独立的叶子 Module，而不是把内部治理 Reviewer 改成业务执行者。
+
+以示例 `inspector` 为例，先实例化并等候就绪。首读只开放原文和成品：
+
+```json
+{
+  "instanceId": "替换为已就绪的实例 ID",
+  "objective": "从首次体验者角度评价场景，列出判断依据",
+  "inputs": { "scope": "当前场景" },
+  "isolation": { "materials": ["原作/第三章.txt", "成品/第三场"] }
+}
+```
+
+- 只想换新会话：用 `isolation: {requireFreshSession: true}`，不改变普通工具及岗位上下文。临时席位占用一个额外 Agent 名额，结束释放；原席位保留。可用 `inspect_call` 的 `witness.sessionId` 核实。缺少容量或宿主无法确认新会话时不回退。支持 FIFO，禁止提升为并行组。
+- 只想用本次提供的文字：用 `isolation: {contextMode: "explicit"}`。指定 `materials` 或 `resultRefs` 也自动启用这个模式：新会话、只读，不挂载原生业务工具、脚本、成员通信、岗位自定义上下文和固定资源。只投递本次目标、约束、验收、输出契约、岗位消费的显式内联输入（`inputs.supplied`）、获准资料和交付。自动默认值、实例绑定、引用型输入和句柄不兼容，改用简洁的叶子模块。资料不足提交 `blocked`，不要猜测；上级可另开调用。
+- `materials` 为 1–128 个工作区相对路径，目录含其全部安全后代。不要授权混放禁止资料的父目录。按岗位原有 `glob/read/grep/read_image` 的允许与拒绝列表分别提供 `material` 的 `list/read/search/image`；额外策略接管的原生操作不借道开放。图片还要求模型和宿主附件支持。`list` 省略路径列出授权入口，`search` 省略路径检索全部入口，区分大小写、单行字面匹配；用 `nextOffset` 翻页。单文件上限 8 MiB，检索跳过超限和非 UTF-8 文本；遍历预算 4096 项、32 MiB，超过预算请缩小范围。
+- 首读完成后，调用者先 `accept_output` 验收，再从 `inspect_call.resultRefs` 选取引用，后续调用传 `isolation: {resultRefs: [{callId: "首读调用 ID"}], materials: ["成品/第三场", "设计/解释.txt"]}`。入口 Agent 用 `callId`，受监督的原始工作另指定 `taskId`。只接收同一调用者拥有的成功、已验收交付，最多 16 项；可指定 `resultHash`，省略则派发时固定。下游在 `inputs.deliveries` 获取账本结构化原件，不是 Supervisor 转述或内部推理。原件不可取或摘要不符则拒绝，不用汇总替代。每次独立调用新开会话，阶段间靠引用衔接，不自动开放其他历史或附件文件。
+
+范围由可信派发者选择，不是用户级安全授权。调用者仍需审查目标、契约、获准文本和文件名是否暗示答案。哈希固定交付数据，不冻结路径所指的文件；需同版复核时使用不可变材料副本。宿主必要约束仍保留，插件不能排除第三方中间件注入或防御恶意并发文件系统替换；不等同于操作系统沙箱。停止使用时，新调用省略该选项即可，已有受限调用不可降级。
 
 ## 增加自己的工具
 

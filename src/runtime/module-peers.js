@@ -50,6 +50,7 @@ export function registerHandle(record, descriptor, { authorize = () => false } =
   if (own(value, 'targetInstanceId')) liveInstance(record, value.targetInstanceId, 'Target');
   const session = record.sessions?.find(item => item.id === value.targetSessionId);
   assert(session, 'Peer target session is not registered in this root');
+  assert(!session.explicitContext, 'Explicit-context seats do not receive peer messages');
   assert((session.instanceId ?? null) === (value.targetInstanceId ?? null), 'Peer target instance/session mismatch');
   assert(typeof authorize === 'function' && authorize(clone(value)) === true, 'Host peer handle authorization denied');
   const entry = { handle: `peer-${randomUUID()}`, ...value, allowedOperations: [value.mode], active: true, createdAt: Date.now() };
@@ -72,6 +73,7 @@ export function resolveHandle(record, handle, { instanceId, operation, rootId = 
   if (entry.targetInstanceId) liveInstance(record, entry.targetInstanceId, 'Target');
   const session = record.sessions?.find(item => item.id === entry.targetSessionId);
   assert(session && (session.instanceId ?? null) === (entry.targetInstanceId ?? null), 'Peer target session is missing or changed');
+  assert(!session.explicitContext, 'Explicit-context seats do not receive peer messages');
   return clone(entry);
 }
 

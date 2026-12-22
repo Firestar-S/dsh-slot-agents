@@ -169,7 +169,7 @@ export class GroupService {
     if (unsettled(instance) || children.some(unsettled)) throw new Error('Settle calls and provisioning before group retirement');
     for (const child of children) await this.dispose(root, { ...member, id: child.ownerId, role: ROLE.Supervisor }, child.id);
     instance.retiredSessions = root.record.sessions
-      .filter(session => session.instanceId === instanceId)
+      .filter(session => session.instanceId === instanceId && !session.isolationCallId)
       .map(session => clone(session));
     root.registry.retire(instanceId, instance.ownerId);
     const retiredIds = new Set(runtime.instanceSessions(root, instanceId).map(session => session.id));

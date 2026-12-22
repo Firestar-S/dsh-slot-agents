@@ -5,6 +5,9 @@ import { CALL_TERMINAL } from '../core/taxonomy.js';
 import { normalizeBindings } from '../module/ports.js';
 import { assignmentOperation } from './assignment-types.js';
 import { normalizeAuthorization } from './capability-policies.js';
+import { ROLE } from '../core/roles.js';
+import { validateMaterials } from './material-access.js';
+import { normalizeResultRefs } from './result-reference.js';
 
 
 const MAX_QUEUED_CALLS = 32;
@@ -34,7 +37,37 @@ const contractHash = call => sha256({ instanceId: call.instanceId, callId: call.
   definitionHash: call.definitionHash, bindingsHash: call.bindingsHash, objective: call.objective, inputs: call.inputs,
   constraints: call.constraints, acceptance: call.acceptanceCriteria, outputContract: call.outputContract,
   ...(call.readOnly ? { readOnly: true } : {}),
+  ...(call.isolation ? { isolation: call.isolation } : {}),
   ...(call.authorization && Object.keys(call.authorization).length ? { authorization: call.authorization } : {}) });
+
+// Dispatch may supply unpinned refs. Registry writes and recovery require the
+// resolved identity, never a copy of the result body or an unpinned selector.
+export function normalizeIsolation(value, module, { requireHash = true } = {}) {
+  if (value === undefined) return undefined;
+  const seat = module.positions[module.entry];
+  assert(seat?.role === ROLE.Agent, 'isolation requires an Agent entry');
+  assert(value && typeof value === 'object' && !Array.isArray(value), 'isolation must be an object');
+  const keys = Object.keys(value);
+  assert(keys.length && keys.every(key => ['requireFreshSession', 'contextMode', 'materials', 'resultRefs'].includes(key)), 'Empty or unknown isolation policy');
+  if (keys.includes('requireFreshSession')) assert(value.requireFreshSession === true, 'isolation.requireFreshSession must be true');
+  if (keys.length === 1 && keys[0] === 'requireFreshSession') return { requireFreshSession: true };
+  if (keys.includes('contextMode')) assert(value.contextMode === 'explicit', 'isolation.contextMode must be explicit');
+  const policy = { requireFreshSession: true, contextMode: 'explicit' };
+  if (keys.includes('materials')) {
+    policy.materials = validateMaterials(value.materials);
+    assert(seat.tools.allow.some(name => ['read', 'read_image', 'glob', 'grep'].includes(name) && !seat.tools.deny.includes(name)), 'isolation.materials requires a declared read, read_image, glob or grep tool');
+  }
+  if (keys.includes('resultRefs')) policy.resultRefs = normalizeResultRefs(value.resultRefs, { requireHash });
+  return policy;
+}
+
+export function checkExplicitInputs(module, supplied, normalized) {
+  for (const [name, binding] of Object.entries(normalized)) {
+    assert(module.interface.inputs[name]?.binding === 'call' && Object.hasOwn(supplied, name) && binding.kind === 'inline',
+      'Explicit isolation permits only explicitly supplied inline call inputs, not instance bindings, implicit defaults, references or handles');
+  }
+}
+
 function callInputs(instance, inputs) {
   assert(inputs && typeof inputs === 'object' && !Array.isArray(inputs), 'Invalid call inputs');
   const callOnly = {};
@@ -96,6 +129,7 @@ export class ModuleInstances {
       assert(equal(bindings, instance.bindings) && instance.bindingsHash === sha256(bindings), 'Instance bindingsHash or normalized bindings mismatch');
       if (instance.pendingCall !== undefined) {
         assert(instance.pendingCall && typeof instance.pendingCall === 'object', 'Invalid pending call');
+        assert(instance.pendingCall.isolation === undefined, 'Cannot promote an isolated call');
         string(instance.pendingCall.oldCallId, 'pendingCall.oldCallId');
         string(instance.pendingCall.objective, 'pendingCall.objective');
         assert(Array.isArray(instance.pendingCall.taskIds) && instance.pendingCall.taskIds.every(value => typeof value === 'string'), 'pendingCall.taskIds must be strings');
@@ -188,6 +222,14 @@ export class ModuleInstances {
       assert(call.definitionHash === instance.definitionHash && call.bindingsHash === instance.bindingsHash && equal(call.moduleRef, instance.moduleRef), 'Call definition/bindings/reference identity mismatch');
       assert(equal(call.outputContract, instance.module.interface.outputs), 'Call output contract mismatch');
       callInputs(instance, call.inputs);
+      if (call.isolation !== undefined) {
+        assert(equal(call.isolation, normalizeIsolation(call.isolation, instance.module)), 'Invalid persisted isolation policy');
+        assert(!call.handoff && !call.promotion, 'Cannot promote an isolated call');
+        if (call.isolation.contextMode === 'explicit') {
+          assert(call.readOnly === true, 'Explicit isolation requires readOnly');
+          checkExplicitInputs(instance.module, call.inputs, call.inputs);
+        }
+      }
       assert(call.contractHash === contractHash(call), 'Call contractHash mismatch');
       if (call.status === 'succeeded') {
         assert(call.result?.status === 'succeeded' && Array.isArray(call.result.evidence) && Array.isArray(call.result.artifacts) && typeof call.result.summary === 'string', 'Invalid succeeded call result');
@@ -283,7 +325,7 @@ export class ModuleInstances {
     this.record.moduleInstances.push(instance);
     return clone(instance);
   }
-  beginCall(instanceId, ownerId, { objective, inputs = {}, constraints = [], acceptance = [], parentCallId = null, readOnly = false, authorization = {} } = {}) {
+  beginCall(instanceId, ownerId, { objective, inputs = {}, constraints = [], acceptance = [], parentCallId = null, readOnly = false, authorization = {}, isolation } = {}) {
     const instance = this.instance(instanceId, ownerId);
     if (instance.status === 'retired') throw new Error('Instance is retired');
     const activeCallIds = instance.activeCallIds, queuedCallIds = queueOf(instance);
@@ -300,6 +342,11 @@ export class ModuleInstances {
     authorization = normalizeAuthorization(authorization);
     for (const [key, value] of Object.entries({ constraints, acceptance })) if (!Array.isArray(value) || value.some(item => typeof item !== 'string')) throw new TypeError(`${key} must be strings`);
     const normalized = normalizeBindings(instance.module.interface.inputs, inputs, { binding: 'call', instanceBindings: instance.bindings });
+    isolation = normalizeIsolation(isolation, instance.module);
+    if (isolation?.contextMode === 'explicit') {
+      checkExplicitInputs(instance.module, inputs, normalized);
+      readOnly = true;
+    }
     nullableString(parentCallId, 'parentCallId');
     if (parentCallId !== null) {
       const parent = this.callRecord(parentCallId);
@@ -313,6 +360,7 @@ export class ModuleInstances {
       id: callId, instanceId, ownerId: instance.ownerId, parentCallId, objective, inputs: normalized,
       constraints: clone(constraints), acceptanceCriteria: clone(acceptance), outputContract: clone(instance.module.interface.outputs),
       ...(readOnly ? { readOnly: true } : {}),
+      ...(isolation ? { isolation } : {}),
       ...(Object.keys(authorization).length ? { authorization: clone(authorization) } : {}),
       moduleRef: clone(instance.moduleRef), definitionHash: instance.definitionHash, bindingsHash: instance.bindingsHash,
       status: startsNow ? 'validating' : 'queued', acceptance: 'pending', taskId: null, assignments: [], createdAt,

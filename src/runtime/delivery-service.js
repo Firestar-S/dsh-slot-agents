@@ -4,6 +4,7 @@ import { CALL_TERMINAL } from '../core/taxonomy.js';
 import { createInteraction, projectInteraction } from '../module/interaction.js';
 import { clone } from '../store/canonical.js';
 import { assignmentView } from './model-projection.js';
+import { resolveResultRefs } from './result-reference.js';
 
 const token = task => ({ revision: task.revision, hash: task.hash });
 
@@ -56,6 +57,11 @@ export class DeliveryService {
       }
       if (a.purpose === 'call' && member.role === ROLE.Agent && a.callId) {
         const call = root.registry.callRecord(a.callId);
+        if (call.isolation || member.isolationCallId) {
+          if (!call.isolation || member.isolationCallId !== call.id || call.witnessSessionId !== member.id ||
+              member.explicitContext !== (call.isolation.contextMode === 'explicit')) throw new Error('Isolation delivery mismatch');
+          if (call.isolation.resultRefs) resolveResultRefs(root, call.ownerId, call.isolation.resultRefs);
+        }
         if (call.parentCallId) {
           if (member.callId !== call.id) await this.ports.prepareTools(root, member, call.id);
           await this.ports.applyNativeToolScope(root, member, call);
@@ -84,11 +90,11 @@ export class DeliveryService {
       // Persist sent before Host handoff. A crash here becomes unconfirmed, not replay.
       await this.ports.save(root);
       const position = this.ports.memberSpec(root, member);
-      const peerMessages = member.role === ROLE.Reviewer ? [] : (root.record.peerMessages ?? []).filter(message => message.toSessionId === member.id && !message.deliveredAt);
+      const peerMessages = member.role === ROLE.Reviewer || member.explicitContext ? [] : (root.record.peerMessages ?? []).filter(message => message.toSessionId === member.id && !message.deliveredAt);
       for (const message of peerMessages) message.deliveredAt = Date.now();
       const request = delivery.payload?.inputs?.request;
       this.ports.send(root, member.row, delivery.envelope.header.from.id, { ...projectInteraction(delivery.envelope),
-        ...(member.role !== ROLE.Reviewer && position?.context ? { positionContext: position.context } : {}),
+        ...(!member.explicitContext && member.role !== ROLE.Reviewer && position?.context ? { positionContext: position.context } : {}),
         ...(peerMessages.length ? { peerData: peerMessages.map(({ id, fromInstanceId, text }) => ({ id, fromInstanceId, text, authority: 'data-only' })) } : {}),
         ...(request ? { requestReminder: { requestId: request.requestId ?? request.id ?? null,
           note: 'This request is addressed to you. Answer it with resolve_request; do not use bind_peer or peer_message, and do not escalate unless a human decision is required.' } } : {}),

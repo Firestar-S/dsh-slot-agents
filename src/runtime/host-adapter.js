@@ -227,6 +227,8 @@ export class HostAdapter {
       : new Set([...visibleNative, ...row.tools.map(tool => tool.name)]);
     const extra = names.filter((name) => !expected.has(name));
     const missing = [...expected].filter((name) => !actual.has(name));
+    // Even a denied tool's schema can carry business data. Do not echo it.
+    if (row.options.explicitContext && extra.length) throw new Error('Explicit context cannot admit foreign tool schemas');
     // Our own tools must be present and unique in every case. A foreign tool
     // installed asynchronously on this exact agent scope (for example a Host
     // feature that auto-attaches after creation) cannot be removed by restrict,
@@ -275,7 +277,7 @@ export class HostAdapter {
       }
       permissions.set(row.agent.session, copiedPreset);
     }
-    if (!row.nativeNames.size) return;
+    if (!row.nativeNames.size && !row.options.explicitContext) return;
     const permissions = this.ctx.permissionPresets;
     if (!permissions || !rootAgent?.session || !row.agent.session) {
       throw new Error('native tool inheritance requires root session permissionPresets');
@@ -307,6 +309,12 @@ export class HostAdapter {
     const available = new Set(agentToolNames(agent, this.ctx.tools));
     const rootNative = row.nativeRoot ? [...ROOT_NATIVE_ALLOW].filter(name => available.has(name)) : [];
     row.effects.push(actx.tools.restrict({ allow: [...row.nativeNames, ...rootNative] }));
+    if (row.options.explicitContext) {
+      // A complete prompt replaces sections, not the Host's dynamic user context.
+      // Required context (including Host constraints) must remain in force.
+      if (typeof actx.systemPrompt.suppressRuntimeContext !== 'function') throw new Error('Host cannot suppress optional runtime context');
+      row.effects.push(actx.systemPrompt.suppressRuntimeContext());
+    }
     row.effects.push(actx.systemPrompt.section({
       name: 'slot-agents-role', order: 100, complete: true, interpolate: false,
       text: row.options.prompt,
@@ -498,6 +506,8 @@ export class HostAdapter {
   }
 
   async _start(options, resume) {
+    const independent = options.explicitContext || options.requireFreshSession;
+    if (independent && options.contextSnapshot) throw new Error('Independent session cannot seed role history');
     const row = this._row(options);
     row.owned = true;
     let factorySettled;
@@ -542,6 +552,18 @@ export class HostAdapter {
         }
         // agent/created listeners are serial and run AFTER setup, before create resolves.
         this._assertSchemas(row);
+        if (independent) {
+          const session = row.agent.session;
+          if (session?.id !== row.id || session.header?.isSeeded || session.header?.parentSession || session.inheritedEventCount !== 0) {
+            throw new Error('Cannot verify independent session');
+          }
+          if (!resume) {
+            const events = session.snapshotEvents?.();
+            if (!Array.isArray(events) || events.some(e => e.surfaceOp || ['turn/start', 'user/message', 'developer/message', 'assistant/message', 'tool/result', 'system/message'].includes(e.type))) {
+              throw new Error('Cannot verify empty initial history for independent session');
+            }
+          }
+        }
         row.ready = true;
         // A role child has no answerer for an approval prompt, so an inherited `ask`
         // policy would fail closed mid-task. The sandbox mode still bounds every write,

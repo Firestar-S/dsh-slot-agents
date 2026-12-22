@@ -21,7 +21,7 @@ export function stageChildCalls(live, parentId, prepared) {
     interactions: [], deliveries: [],
   };
   const registry = new ModuleInstances(record, live.registry);
-  const links = [], monitored = [], seats = new Map();
+  const links = [], monitored = [], seats = new Map(), deferred = [];
   const root = {
     ...live, record, registry, ledger: new NativeLedger(record),
     monitor: { register: call => monitored.push(call) },
@@ -33,6 +33,7 @@ export function stageChildCalls(live, parentId, prepared) {
       },
     },
     childBatch: {
+      defer: start => deferred.push(start),
       reserve(seat) {
         if (!seat?.capabilityReady || seats.has(seat)) throw new Error('Child entry Agent unavailable');
         const draft = { ...seat };
@@ -62,5 +63,10 @@ export function stageChildCalls(live, parentId, prepared) {
     publishLinks();
     publishMonitor();
   }
-  return { root, publish };
+  // Never open Host sessions on a speculative root. A failed launch after
+  // publish is a failed child, not grounds to replay an already committed batch.
+  async function startDeferred() {
+    for (const start of deferred.splice(0)) await start(live);
+  }
+  return { root, publish, startDeferred };
 }

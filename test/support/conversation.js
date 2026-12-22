@@ -148,7 +148,7 @@ export async function conversation(t, { seed = true, toolRegistry } = {}) {
     await drain(runtime);
   };
   const c = {
-    runtime, root, library, workspace, adapter, agent, emit, fire, beforeStep,
+    runtime, root, library, workspace, adapter, agent, anchor, emit, fire, beforeStep,
     member: roleMember, tool, invoke, reject, drain,
     async pause() { root.record.paused = true; root.record.pauseReason = 'test pause'; await runtime.save(root); },
     async unpause() { root.record.paused = false; root.record.pauseReason = null; await runtime.save(root); },

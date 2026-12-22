@@ -127,6 +127,30 @@ async function childFixture(t, reviewMode, leaf) {
   return { c, instanceId, spec };
 }
 
+for (const mode of ['off', null]) {
+  test(`${mode ?? 'default'}: Supervisor can delegate an explicit leaf without inheriting its parent`, async t => {
+    const { c, instanceId, spec } = await childFixture(t, mode, true);
+    const { calls: [child] } = await c.invoke('Supervisor', 'call_children', {
+      calls: [{ ...spec, isolation: { contextMode: 'explicit' } }],
+    }, { instanceId });
+    if (!mode) {
+      assert.equal(child.status, 'awaiting-review');
+      assert.ok(c.member('Reviewer', instanceId).row.messages.at(-1).inputs.childCallScope.isolation.requireFreshSession);
+      await c.invoke('Reviewer', 'submit_review', { verdict: 'approve' }, { instanceId });
+    } else assert.equal(child.status, 'running');
+    const call = c.root.registry.callRecord(child.callId);
+    const seat = c.runtime.members.get(call.witnessSessionId);
+    assert.equal(seat.explicitContext, true);
+    assert.equal(seat.busy, true);
+    assert.doesNotMatch(JSON.stringify(seat.row.messages), /Schedule children/);
+    await c.invoke('Agent', 'submit_result', { status: 'blocked', divergence: {
+      observed: 'no evidence', expected: 'evidence', impact: 'cannot inspect', proposedAdjustment: 'add evidence', evidenceRefs: ['missing'] },
+    }, { toolRef: { member: seat, entry: seat.row.options.tools.find(t => t.name === 'submit_result') } });
+    assert.equal(call.status, 'failed');
+    assert.ok(seat.row.disposed);
+  });
+}
+
 for (const mode of ['off', 'verify-only', null]) for (const leaf of [true, false]) {
   test(`${mode ?? 'default'}: immediate and FIFO ${leaf ? 'leaf' : 'team'} launches share parent review`, async t => {
     const { c, instanceId, spec } = await childFixture(t, mode, leaf);

@@ -53,6 +53,7 @@ export class CallQueue {
   async promote(root, member, { callId, reason, alias, objective, inputs, constraints, acceptance }) {
     if (member.role !== ROLE.Coordinator) throw new Error('Only the Coordinator may promote a queued call into a new project group');
     const ownerId = this.ports.owner(root, member), call = root.registry.callRecord(callId, ownerId);
+    if (call.isolation !== undefined) throw new Error('Cannot promote an isolated call; use the existing FIFO queue');
     if (call.promotion?.callId) {
       return { callId, status: 'spawned', instanceId: call.promotion.instanceId, newCallId: call.promotion.callId, alias: call.promotion.alias, alreadyPromoted: true };
     }
@@ -94,6 +95,7 @@ export class CallQueue {
       if (instance.status !== 'idle' || !instance.pendingCall) continue;
       const pending = instance.pendingCall;
       const oldCall = root.record.moduleCalls.find(call => call.id === pending.oldCallId);
+      if (pending.isolation !== undefined || oldCall?.isolation !== undefined) throw new Error('Cannot promote an isolated call');
       if (oldCall && callHeld(root, oldCall)) continue;
       let createdCallId = null;
       instance.startingPendingCall = true;

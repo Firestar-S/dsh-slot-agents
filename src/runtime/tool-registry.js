@@ -7,6 +7,7 @@ import { projectInteraction } from '../module/interaction.js';
 import { suggestWiring } from '../module/suggest.js';
 import { clone } from '../store/canonical.js';
 import { assignmentView, callView, descendantRoster, instanceView } from './model-projection.js';
+import { availableResultRefs } from './result-reference.js';
 import { inspectPeer, registerHandle } from './module-peers.js';
 import { taskDispatchBlocked } from './task-control.js';
 
@@ -280,14 +281,17 @@ function inspectInstance({ root, member, ports, args }) {
 function inspectCall({ root, member, ports, args }) {
   const self = member.instanceId && args.callId === member.assignment?.callId &&
     root.registry.callRecord(args.callId).instanceId === member.instanceId;
+  let call;
   try {
-    return callDiagnostics(root.record, root.registry.callRecord(args.callId, self ? undefined : ports.ownerId));
+    call = root.registry.callRecord(args.callId, self ? undefined : ports.ownerId);
   } catch (error) {
     if (member.role !== ROLE.Coordinator) throw error;
-    const call = root.registry.callRecord(args.callId);
+    call = root.registry.callRecord(args.callId);
     if (!ports.descendantOfRoot(call)) throw error;
-    return callDiagnostics(root.record, call);
   }
+  const view = callDiagnostics(root.record, call);
+  const resultRefs = availableResultRefs(root, ports.ownerId, call);
+  return resultRefs.length ? { ...view, resultRefs } : view;
 }
 
 function callDiagnostics(record, call) {
@@ -318,6 +322,6 @@ function inspectAssignment({ root, ports, member }) {
   if (!delivery?.envelope) return assignmentView(member.assignment);
   const position = ports.memberSpec();
   return { ...projectInteraction(delivery.envelope),
-    ...(member.role !== ROLE.Reviewer && position?.context ? { positionContext: position.context } : {}),
+    ...(!member.explicitContext && member.role !== ROLE.Reviewer && position?.context ? { positionContext: position.context } : {}),
     assignment: assignmentView(member.assignment) };
 }

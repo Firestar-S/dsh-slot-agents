@@ -3,6 +3,8 @@ import { CALL_TERMINAL } from '../core/taxonomy.js';
 import { normalizeBindings } from '../module/ports.js';
 import { canonical } from '../store/canonical.js';
 import { stageChildCalls } from './call-batch.js';
+import { checkExplicitInputs, normalizeIsolation } from './module-instances.js';
+import { resolveResultRefs } from './result-reference.js';
 
 export class CallService {
   constructor(ports) { this.ports = ports; }
@@ -34,7 +36,7 @@ export class CallService {
     }
   }
   /** Validation-only call preparation. Never creates a call, task or delivery. */
-  async prepareCall(root, member, { instanceId, objective, inputs = {}, constraints = [], acceptance = [], taskIds, readOnly = false, authorization = {} }) {
+  async prepareCall(root, member, { instanceId, objective, inputs = {}, constraints = [], acceptance = [], taskIds, readOnly = false, authorization = {}, isolation }) {
     if (typeof readOnly !== 'boolean') throw new Error('call_module readOnly must be boolean');
     const ownerId = this.ports.owner(root, member), instance = root.registry.instance(instanceId, ownerId);
     if (instance.pendingCall && !instance.startingPendingCall) {
@@ -49,6 +51,15 @@ export class CallService {
     // slot or creating a ledger task. This includes ports not consumed by entry:
     // a later worker must not discover a fabricated reference after approval.
     const selectedInputs = normalizeBindings(instance.module.interface.inputs, inputs, { binding: 'call', instanceBindings: instance.bindings });
+    isolation = normalizeIsolation(isolation, instance.module, { requireHash: false });
+    if (isolation?.contextMode === 'explicit') {
+      readOnly = true;
+      checkExplicitInputs(instance.module, inputs, selectedInputs);
+      if (isolation.resultRefs) {
+        isolation.resultRefs = resolveResultRefs(root, ownerId, isolation.resultRefs).map(({ callId, taskId, resultHash }) =>
+          ({ callId, ...(taskId ? { taskId } : {}), resultHash }));
+      }
+    }
     for (const [name, value] of Object.entries(selectedInputs)) {
       if (value.kind !== 'reference') continue;
       const kind = { document: 'documents', skill: 'skills', module: 'modules' }[instance.module.interface.inputs[name].type];
@@ -72,12 +83,12 @@ export class CallService {
         if (parent.composition.calls[compositionAlias]) throw new Error('Composition call selection is already fixed');
       }
     }
-    const projected = await this.ports.projectInputs(root, instance.module, entryAgent ? entryName : supervisorPosition, selectedInputs, instance.id, readOnly, { readOnly, authorization });
-    return { ownerId, instance, objective, inputs, constraints, acceptance, taskIds, readOnly, authorization, entryAgent, projected, compositionAlias };
+    const projected = await this.ports.projectInputs(root, instance.module, entryAgent ? entryName : supervisorPosition, selectedInputs, instance.id, readOnly, { readOnly, authorization, isolation });
+    return { ownerId, instance, objective, inputs, constraints, acceptance, taskIds, readOnly, authorization, isolation, entryAgent, projected, compositionAlias };
   }
   async commitCall(root, member, prepared) {
     const { ownerId, instance, objective, inputs, constraints, acceptance, taskIds, readOnly, authorization, entryAgent, projected, compositionAlias } = prepared;
-    const call = root.registry.beginCall(instance.id, ownerId, { objective, inputs, constraints, acceptance, parentCallId: member.assignment?.callId ?? null, readOnly, authorization });
+    const call = root.registry.beginCall(instance.id, ownerId, { objective, inputs, constraints, acceptance, parentCallId: member.assignment?.callId ?? null, readOnly, authorization, isolation: prepared.isolation });
     root.context?.link('call', call.id, this.ports.linkTargets(root, member, taskIds));
     const task = await this.ports.task(root, ownerId, entryAgent ? ROLE.Agent : ROLE.Supervisor, objective, { instanceId: instance.id, callId: call.id, contractHash: call.contractHash,
       definitionHash: instance.definitionHash, moduleRef: instance.moduleRef, inputs: call.inputs, outputContract: call.outputContract }, { constraints, acceptance });
@@ -86,7 +97,19 @@ export class CallService {
     if (call.status === 'queued') {
       return { callId: call.id, instanceId: instance.id, status: 'queued', position: root.registry.queuePosition(call.id) };
     }
-    return this.launch(root, root.registry.callRecord(call.id), projected);
+    try {
+      return await this.launch(root, root.registry.callRecord(call.id), projected);
+    } catch (error) {
+      // FIFO has its own failure path; child launches are staged atomically.
+      // Do not leave an unusable top-level isolated session occupying the slot.
+      if (call.isolation && !call.parentCallId) {
+        const current = root.registry.callRecord(call.id);
+        if (!CALL_TERMINAL.has(current.status)) root.registry.transition(call.id, ownerId, 'failed');
+        root.monitor.stop(current, 'Isolated entry Agent failed to start');
+        await root.ledger.cancelTask(task.id, { reason: 'Isolated entry Agent failed to start', actorId: ownerId });
+      }
+      throw error;
+    }
   }
   async startApproved(root, call, projected) {
     const { module } = root.registry.instance(call.instanceId);
@@ -144,6 +167,10 @@ export class CallService {
     const calls = [];
     for (const item of prepared) calls.push(await this.commitCall(batch.root, member, item));
     batch.publish();
+    await batch.startDeferred();
+    for (const item of calls) {
+      if (item.status === 'validating') item.status = root.registry.callRecord(item.callId).status;
+    }
     return calls;
   }
 }
