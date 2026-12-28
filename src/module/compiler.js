@@ -1,6 +1,6 @@
 import { clone } from '../store/canonical.js';
 import { isEntryRole } from '../core/roles.js';
-import { normalizeModuleSpec, normalizeExactRef } from './spec.js';
+import { normalizeModuleSpec, normalizeExactRef, moduleLimits } from './spec.js';
 import { normalizeBindings, normalizeBinding, matchPortTypes } from './ports.js';
 
 export { parseModuleSpec, normalizeModuleSpec } from './spec.js';
@@ -146,7 +146,36 @@ export async function compileModule(input, options = {}) {
     for (const [alias, child] of Object.entries(modules)) for (const [name, port] of Object.entries(child.interface.inputs)) {
       assert(!port.required || own(spec.uses[alias].bindings, name) || wired.has(`${alias}/${name}`), `uses.${alias}: missing required child input ${name}`);
     }
+    if (spec.parallelRead) validateReaders(spec, modules, checks);
     return { ...spec, compiled: { references, typeChecks: checks, modules } };
   }
   return compile(root, new Set(), 0);
+}
+
+// Opt-in v1 recipe: the only data flowing into either fresh session is the
+// exact same inline text. The parent synthesizes, not copies, the final answer.
+function validateReaders(spec, modules, checks) {
+  const limits = moduleLimits(spec);
+  assert(spec.positions[spec.entry].role === 'Supervisor' && limits.delegateSupervisor &&
+    limits.maxActiveChildCalls >= 2 && limits.maxAgentDepth >= 2 && limits.reviewMode === 'gated' && limits.reviewPolicy !== 'aggressive' &&
+    Object.keys(spec.positions).length === 3 && ['Supervisor', 'Reviewer', 'Provisioner'].every(role => Object.values(spec.positions).some(p => p.role === role)),
+  'parallelRead requires a gated Supervisor with delegation, depth and child capacity >= 2');
+  assert(Object.keys(modules).length === 2 && spec.wiring.length === 2 && checks.every(c => c.status === 'compatible'),
+    'parallelRead requires two independent, compatible material wires');
+  for (const [alias, m] of [['$', spec], ...Object.entries(modules)]) {
+    const input = m.interface.inputs.material;
+    assert(Object.keys(m.interface.inputs).length === 1 && input?.type === 'string' && input.required &&
+      input.binding === 'call' && !own(input, 'default') && m.positions[m.entry].consumes.includes('material'),
+    `parallelRead ${alias}: require one consumed, explicit string input material`);
+    assert(Object.values(m.interface.outputs).some(p => p.required && !own(p, 'default')),
+      `parallelRead ${alias}: require a non-default output`);
+    assert(!Object.keys(m.tools).length && Object.values(m.positions).every(p => !p.skills.length && !p.documents.length && !p.tools.allow.length),
+      `parallelRead ${alias}: only text-only positions without tools or fixed resources are allowed`);
+    if (alias === '$') continue;
+    const seat = m.positions[m.entry];
+    assert(moduleLimits(m).maxAgents >= 2 && moduleLimits(m).maxSubordinates >= 2, `parallelRead ${alias}: reserve capacity for a fresh reader`);
+    assert(seat.role === 'Agent' && Object.keys(m.positions).length === 1 && !Object.keys(m.uses).length && !m.wiring.length &&
+      !Object.keys(spec.uses[alias].bindings).length && spec.wiring.some(edge => edge.from.instance === '$' && edge.to.instance === alias),
+    `parallelRead ${alias}: expected a single wired Agent leaf`);
+  }
 }

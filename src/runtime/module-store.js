@@ -72,6 +72,7 @@ export class ModuleStore {
     const snapshot = validateModuleRecord(record);
     snapshot.updatedAt = Date.now();
     const needsRecovery = Boolean(snapshot.paused ||
+      snapshot.notifications?.some(item => item.state === 'pending') ||
       snapshot.deliveries.some(item => DELIVERY_PENDING.has(item.state)) ||
       snapshot.moduleCalls.some(call => !CALL_TERMINAL.has(call.status)) ||
       snapshot.moduleInstances.some(item => item.status === 'creating') ||

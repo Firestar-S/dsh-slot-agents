@@ -21,7 +21,8 @@ async function fixture(t, { source = script, tool = declaration(), kind = 'skill
   const workspace = await mkdtemp(join(tmpdir(), 'module-tools-test-'));
   assert.equal(resolve(workspace), workspace);
   assert.equal(workspace.startsWith(join(tmpdir(), 'module-tools-test-')), true);
-  t.after(() => rm(workspace, { recursive: true, force: true }));
+  // Windows may retain the terminated tool's working-directory handle briefly.
+  t.after(() => rm(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const store = new PackageStore({ workspace });
   const entry = await store.put(kind, { format: `slot-agents/${kind === 'skills' ? 'skill' : 'module'}`, version: 1, id: 'sample', context: 'Instructions accompanying implementations', tools }, { files: { 'bin/tool.mjs': source } });
   return { workspace, entry, store };

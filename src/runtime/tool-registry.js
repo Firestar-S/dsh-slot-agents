@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { ROLE } from '../core/roles.js';
 import { CALL_TERMINAL } from '../core/taxonomy.js';
 import { moduleCard } from '../module/assets.js';
-import { createExecutionPlan } from '../module/execution-plan.js';
+import { preflightModule } from '../module/preflight.js';
+import { parallelReadView } from './parallel-read.js';
 import { projectInteraction } from '../module/interaction.js';
 import { suggestWiring } from '../module/suggest.js';
 import { clone } from '../store/canonical.js';
@@ -31,8 +32,12 @@ const tools = {
   bind_peer: { run: bindPeer },
   peer_observe: { run: observePeer },
   peer_message: { run: messagePeer },
-  draft_asset: { run: ({ ports, root, args }) => {
+  draft_asset: { run: async ({ ports, root, args }) => {
     if (args.replaces) ports.ownedDraft(args.replaces);
+    if (args.patch !== undefined) {
+      if (args.definition !== undefined) throw new Error('Use either definition or patch, not both');
+      return ports.recordDraft(await root.authoring.derivePatch(args.kind, args));
+    }
     return ports.recordDraft(root.authoring.draft(args.kind, args.definition, args.files ?? {}, {
       base: args.base ?? null, replaces: args.replaces ?? null,
     }));
@@ -48,7 +53,7 @@ const tools = {
   inspect_module: { run: async ({ root, args }) => (await root.library.resolve('modules', args.module)).body },
   check_module: { run: async ({ root, ports, args }) => {
     const entry = await root.library.compile(args.module);
-    createExecutionPlan(entry.compiled, root.toolRegistry);
+    preflightModule(entry.compiled, root.toolRegistry);
     await ports.validateResources(entry.compiled);
     return { ok: true, module: args.module, checks: entry.compiled.compiled.typeChecks };
   } },
@@ -117,6 +122,7 @@ const tools = {
     hint: 'summarize the evidence and cite files or settled results; do not paste whole logs.',
     run: ({ ports, args }) => ports.result(args),
   },
+  publish_preview: { limit: 4 * KiB, run: ({ ports, args }) => ports.publishPreview(args) },
   submit_report: {
     handoff: true, finish: true, limit: 16 * KiB,
     hint: 'keep outputs as a short typed summary; pass childCallIds and workTaskIds for settled results, or reportPath for a workspace JSON artifact. Do not paste stage transcripts into outputs.',
@@ -298,6 +304,7 @@ function callDiagnostics(record, call) {
   const reportFailures = (record.reportFailures ?? []).filter(item => item.callId === call.id);
   const retries = (record.retries ?? []).filter(item => item.callId === call.id);
   const view = callView(call);
+  if (call.parallelRead) view.parallelRead = parallelReadView(record, call);
   if (!reportFailures.length && !retries.length) return view;
   return { ...view, diagnostics: {
     ...(reportFailures.length ? { reportFailures: clone(reportFailures) } : {}),

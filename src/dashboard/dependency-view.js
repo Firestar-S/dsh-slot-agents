@@ -4,7 +4,8 @@ import { saAssetKindLabel } from './zh-cn.js';
 const dependencyKinds = ['modules', 'skills', 'documents', 'tools'];
 const dependencyText = value => typeof value === 'string' ? value : value == null ? '' : JSON.stringify(value);
 const dependencyStatusLabels = { resolved: '已解析', error: '解析失败' };
-const dependencyRelationLabels = { extends: '继承', module: '子模块引用', agent: '代理引用', skills: '技能引用', documents: '文档引用', tools: '工具包引用' };
+const dependencyRelationLabels = { extends: '继承', module: '子模块引用', agent: '代理引用', skills: '技能引用', documents: '文档引用', tools: '工具包引用', default: '端口默认值引用', binding: '子模块输入绑定' };
+const dependencyPositionLabel = relation => relation === 'module' || relation === 'binding' ? '子模块别名' : relation === 'tools' ? '工具别名' : '岗位';
 const dependencyIssueLabels = {
   'Exact dependency package was not found.': '未找到精确版本的依赖包。',
   'Exact dependency package failed integrity verification.': '精确版本的依赖包未通过完整性校验。',
@@ -15,6 +16,13 @@ const dependencyIssueLabels = {
   'An authored module dependency map is invalid.': '定义中的模块依赖映射无效。',
   'An authored position map is invalid.': '定义中的岗位映射无效。',
   'An authored position is invalid.': '定义中的岗位无效。',
+  'Dependency port type is unavailable.': '无法确定端口类型，请检查子模块的输入声明。',
+  'An authored port binding is invalid.': '端口绑定无效，请核对绑定值与端口类型。',
+  'Reference has no native catalog kind.': '资产目录不支持此引用类型，无法核实依赖。',
+  'An authored port map is invalid.': '定义中的端口映射无效。',
+  'An authored port is invalid.': '定义中的端口无效。',
+  'An authored interface is invalid.': '定义中的模块接口无效。',
+  'An authored binding map is invalid.': '定义中的子模块输入绑定映射无效。',
   'Dependency traversal was truncated by the node or depth limit.': '依赖遍历达到节点数量或深度上限，已截断。',
 };
 const dependencyLabel = (labels, value) => Object.hasOwn(labels, value) ? labels[value] : dependencyText(value);
@@ -93,5 +101,5 @@ export function DependencyView({ rootId, request, kind, reference, onSelect, onE
           h('span', null, ` · 键：${dependencyText(dependencyNode?.key)} · ${saAssetKindLabel(dependencyNode?.kind)} · ${dependencyText(dependencyNode?.ref?.id)}@${dependencyText(dependencyNode?.ref?.revision)} · ${dependencyText(dependencyNode?.ref?.hash)} · 状态：${dependencyLabel(dependencyStatusLabels, dependencyNode?.status) || '未知（未校验）'}`));
       })) : h('p', null, '未返回依赖节点。'),
       h('h4', null, '引用关系（来源 → 目标，不代表执行顺序）'),
-      dependencyData.edges.length ? h('ul', null, ...dependencyData.edges.map((dependencyEdge, dependencyIndex) => h('li', { key: dependencyIndex }, `${dependencyText(dependencyEdge?.from)} → ${dependencyText(dependencyEdge?.to)} · 关系：${dependencyLabel(dependencyRelationLabels, dependencyEdge?.relation)}${dependencyEdge?.position !== undefined ? ` · 岗位：${dependencyText(dependencyEdge.position)}` : ''}`))) : h('p', null, '未返回依赖关系。')) : null);
+      dependencyData.edges.length ? h('ul', null, ...dependencyData.edges.map((dependencyEdge, dependencyIndex) => h('li', { key: dependencyIndex }, `${dependencyText(dependencyEdge?.from)} → ${dependencyText(dependencyEdge?.to)} · 关系：${dependencyLabel(dependencyRelationLabels, dependencyEdge?.relation)}${dependencyEdge?.position !== undefined ? ` · ${dependencyPositionLabel(dependencyEdge.relation)}：${dependencyText(dependencyEdge.position)}` : ''}`))) : h('p', null, '未返回依赖关系。')) : null);
 }

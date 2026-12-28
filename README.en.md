@@ -12,16 +12,20 @@ Target: DSH `0.3.0-rc.2` with Node.js `24.22.3` or later, subject to DSH’s own
 
 ```sh
 # From a downloaded release archive
-dsh plugin --profile demo add ./dsh-slot-agents-0.9.0.tgz
+dsh plugin --profile demo add ./dsh-slot-agents-0.10.0.tgz
 
 # From npm
-dsh plugin --profile demo add dsh-slot-agents@0.9.0
+dsh plugin --profile demo add dsh-slot-agents@0.10.0
 
 # From a local checkout
 dsh plugin --profile demo add /absolute/path/to/dsh-slot-agents
 ```
 
 Start or restart DSH and confirm that the plugin is enabled under **Plugins**.
+
+## Optional: two independent readings
+
+From the package directory run `node scripts/seed-parallel-read.mjs --destination-library /path/to/workspace/library` to preview, then add `--apply` to publish the two example modules. Ask the Coordinator to use `parallel-read` with the exact text in `inputs.material`. Both readers receive the same inline text in fresh read-only sessions. The Supervisor may request one replacement in total by rejecting a reading with a reason and `retry: true`. Both selected readings must be accepted before a comparison can be submitted. The original readings are attached for human review. No file access or automatic retry is implied.
 
 ## Try a read-only review
 

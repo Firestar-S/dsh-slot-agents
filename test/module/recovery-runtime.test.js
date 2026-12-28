@@ -5,6 +5,22 @@ import { ModuleRuntime } from '../../src/runtime/module-runtime.js';
 import { ModuleStore } from '../../src/runtime/module-store.js';
 import { AssetLibrary } from '../../src/module/assets.js';
 import { createSupervisedModuleSpec } from '../../src/module/spec.js';
+import { moduleDashboardHandler } from '../../src/dashboard/module-server.js';
+
+async function ownerPost(h, operation, args, kind = 'owner') {
+  const handle = moduleDashboardHandler({ agents: new Map([[h.root.id, h.root.agent]]) }, h.runtime, operation);
+  const req = { method: 'POST', headers: { 'content-type': 'application/json' }, async *[Symbol.asyncIterator]() { yield JSON.stringify({ rootId: h.root.id, ...args }); } };
+  const res = { writeHead(status) { this.status = status; }, end(value) { this.body = JSON.parse(value); } };
+  await handle(req, res, { principal: { kind } });
+  if (res.status !== 200) throw new Error(res.body.error);
+  return res.body;
+}
+
+async function abandon(h, callId) {
+  const args = { decision: 'abandon-call', callId, reason: 'Owner accepts uncertain outcome' };
+  const { token } = await ownerPost(h, 'recovery-preview', args);
+  return ownerPost(h, 'recovery-confirm', { ...args, token });
+}
 
 class Anchor {
   constructor() { this.values = new Map(); }
@@ -38,8 +54,12 @@ async function setup(t) {
   definition.interface.outputs = { answer: { type: 'string', required: true } }; definition.positions.worker.outputs = { answer: { type: 'string', required: true } };
   const entry = await library.put('modules', definition), agents = [], runtimes = [];
   const roots = { initialize: (rootId, _agent, module) => ModuleStore.initialize({ workspace, rootId, key, anchor, module }), open: rootId => ModuleStore.open({ workspace, rootId, key, anchor }) };
-  const start = async restore => {
+  const start = async (restore, blockedId) => {
     const host = adapter(), runtime = new ModuleRuntime({ on() { return () => {}; } }, { adapter: host, roots, library: () => library });
+    if (blockedId) host.resumeRole = async options => {
+      if (options.id === blockedId) throw Object.assign(Error('busy'), { code: 'ROLE_WRITER_BUSY', sessionId: blockedId });
+      return host.createRole(options);
+    };
     agents.push(host); runtimes.push(runtime);
     await runtime.initialize({ id: 'root' }, restore ? undefined : rootModule, { restore }); await drain(runtime);
     return { runtime, root: runtime.root('root'), host };
@@ -61,6 +81,85 @@ async function setup(t) {
   return { start, invoke, create, begin, crashAndRestore };
 }
 
+test('busy idle Supervisor parks only its team and preserves every seat across restart', async t => {
+  const f = await setup(t), live = await f.start(false), id = await f.create(live), other = await f.create(live, 'other');
+  const seats = live.root.record.sessions.filter(s => s.instanceId === id);
+  const blocked = seats.find(s => s.role === 'Supervisor').id;
+  await live.runtime.save(live.root); await live.runtime.dispose();
+  const h = await f.start(true, blocked);
+  assert.equal(h.root.registry.instance(id).status, 'retired');
+  assert.equal(h.root.registry.instance(other).status, 'idle');
+  assert.ok(seats.every(s => !h.runtime.members.has(s.id)));
+  assert.equal(h.host.delivered.length, 0);
+  const again = await f.crashAndRestore(h);
+  const result = await again.runtime.groups.reactivate(again.root, again.root.coordinator, { instanceId: id });
+  assert.equal(result.status, 'idle');
+  assert.ok(seats.every(s => again.runtime.members.has(s.id)));
+});
+
+test('paused team defers an unassigned shared worker and reconnects only after release', async t => {
+  const f = await setup(t), live = await f.start(false), id = await f.create(live);
+  await f.begin(live, id);
+  const blocked = live.runtime.roleMember(live.root, id, 'Agent').id;
+  live.root.record.paused = true;
+  await live.runtime.save(live.root); await live.runtime.dispose();
+  const h = await f.start(true, blocked);
+  assert.equal(h.root.record.paused, true);
+  assert.ok(h.root.deferredWorkers.has(blocked));
+  assert.equal(h.runtime.members.has(blocked), false);
+  await assert.rejects(h.runtime.reconnectWorker(h.root, blocked), /仍被占用/);
+  h.host.resumeRole = h.host.createRole;
+  await h.runtime.reconnectWorker(h.root, blocked);
+  assert.ok(h.runtime.members.has(blocked));
+  assert.equal(h.host.delivered.length, 0);
+  await assert.rejects(h.runtime.reconnectWorker(h.root, blocked), /状态已变化/);
+});
+
+test('busy writer on an active team still requires explicit recovery', async t => {
+  const f = await setup(t), live = await f.start(false), id = await f.create(live);
+  await f.begin(live, id);
+  const blocked = live.runtime.roleMember(live.root, id, 'Supervisor').id;
+  await live.runtime.save(live.root); await live.runtime.dispose();
+  await assert.rejects(f.start(true, blocked), error => error.code === 'ROLE_WRITER_BUSY' && error.recovery.sessionId === blocked);
+});
+
+test('reviewed worker retry retains the active call and queued successor, consumes proof once', async t => {
+  const { retryStep } = await import('../../src/runtime/step-retry.js');
+  const f = await setup(t), live = await f.start(false), id = await f.create(live), call = await f.begin(live, id);
+  const worker = live.runtime.roleMember(live.root, id, 'Agent');
+  await f.invoke(live, live.runtime.roleMember(live.root, id, 'Supervisor'), 'submit_plan',
+    { operation: 'work', target: { agentId: worker.id }, input: { steps: [{ objective: 'original' }] } });
+  await f.invoke(live, live.runtime.roleMember(live.root, id, 'Reviewer'), 'submit_review', { verdict: 'approve' });
+  const successor = await f.begin(live, id);
+  live.root.registry.transition(call.callId, 'root', 'paused');
+  const { runtime, root, host } = await f.crashAndRestore(live);
+  const deliveryId = worker.deliveryId, old = root.record.deliveries.find(d => d.id === deliveryId);
+  runtime.members.get(worker.id).row.agent.status = 'idle';
+  const retry = (token, ok = true) => retryStep(runtime, root, { deliveryId, token }, !!token, async () => ({ ok, reason: '工具已执行' }));
+  await assert.rejects(retry(undefined, false), /工具已执行/);
+  const preview = await retry();
+  assert.equal(preview.queuedCount, 1);
+  assert.equal(host.delivered.length, 0);
+  await assert.rejects(retry(preview.token, false), /工具已执行/);
+  await assert.rejects(retry(preview.token), /重新检查/);
+  assert.equal(old.state, 'unconfirmed');
+  const result = await retry((await retry()).token);
+  const next = root.record.deliveries.find(d => d.id === result.deliveryId);
+  assert.equal(next.retryOf, old.id);
+  assert.equal(old.state, 'cancelled');
+  assert.deepEqual(next.assignment, old.assignment);
+  assert.deepEqual(next.payload, old.payload);
+  assert.equal(host.delivered.length, 1);
+  assert.equal(host.delivered[0].id, worker.id);
+  assert.equal(root.registry.callRecord(call.callId).status, 'running');
+  assert.equal(root.registry.callRecord(successor.callId).status, 'queued');
+  assert.equal(root.record.paused, false);
+  await assert.rejects(retry(), /故障暂停/);
+  const restored = await f.crashAndRestore({ root, runtime, host });
+  assert.equal(restored.host.delivered.length, 0);
+  assert.equal(restored.root.record.deliveries.find(d => d.id === next.id).state, 'unconfirmed');
+});
+
 test('restored sent Agent work becomes unconfirmed, never replayed, and explicit abandon records indeterminate', async t => {
   const f = await setup(t), live = await f.start(false), instanceId = await f.create(live), call = await f.begin(live, instanceId);
   const supervisor = live.runtime.roleMember(live.root, instanceId, 'Supervisor');
@@ -78,7 +177,7 @@ test('restored sent Agent work becomes unconfirmed, never replayed, and explicit
   assert.ok(facts.unconfirmedDeliveries.some(item => item.deliveryId === deliveryId));
   await assert.rejects(f.invoke(recovered, recovered.root.coordinator, 'recover_root', { decision: 'resume-queued', reason: 'Cannot guess whether read executed' }), /Cannot resume|unconfirmed|unresolved/i);
   assert.equal(recovered.root.record.paused, true);
-  const decision = await f.invoke(recovered, recovered.root.coordinator, 'recover_root', { decision: 'abandon-call', callId: call.callId, reason: 'User abandons uncertain execution; do not retry', confirmUserDecision: true });
+  const decision = await abandon(recovered, call.callId);
   assert.equal(decision.externalEffectsRolledBack, false);
   assert.equal(recovered.root.registry.callRecord(call.callId).status, 'indeterminate');
   assert.equal(recovered.root.registry.instance(instanceId).status, 'idle');
@@ -103,12 +202,36 @@ test('abandon-call without explicit human confirmation is rejected before mutati
   await f.invoke(live, live.runtime.roleMember(live.root, instanceId, 'Reviewer'), 'submit_review', { verdict: 'approve' });
   const recovered = await f.crashAndRestore(live);
   await assert.rejects(f.invoke(recovered, recovered.root.coordinator, 'recover_root',
-    { decision: 'abandon-call', callId: call.callId, reason: 'Model tries to abandon without asking' }), /explicit human decision/);
+    { decision: 'abandon-call', callId: call.callId, reason: 'Model tries to abandon without asking' }), /schema unknown property callId/);
   assert.equal(recovered.root.registry.callRecord(call.callId).status, 'running');
-  const decision = await f.invoke(recovered, recovered.root.coordinator, 'recover_root',
-    { decision: 'abandon-call', callId: call.callId, reason: 'User explicitly chose to abandon', confirmUserDecision: true });
+  const args = { decision: 'abandon-call', callId: call.callId, reason: 'Owner accepts unknown' };
+  await assert.rejects(recovered.runtime.recover(recovered.root, recovered.root.coordinator, { ...args, confirmUserDecision: true }), /explicit human decision/);
+  await assert.rejects(ownerPost(recovered, 'recovery-preview', args, 'other'), /Owner peer/);
+  const { token, label, callIds } = await ownerPost(recovered, 'recovery-preview', args);
+  assert.equal(label, 'team');
+  assert.deepEqual(callIds, [call.callId]);
+  recovered.root.record.moduleCalls[0].updatedAt += 1;
+  await assert.rejects(ownerPost(recovered, 'recovery-confirm', { ...args, token }), /已变化，请重新预览/);
+  await assert.rejects(ownerPost(recovered, 'recovery-confirm', { ...args, token }), /已失效，请重新预览/);
+  assert.equal(recovered.root.registry.callRecord(call.callId).status, 'running');
+  const decision = await abandon(recovered, call.callId);
   assert.equal(decision.externalEffectsRolledBack, false);
   assert.equal(recovered.root.registry.callRecord(call.callId).status, 'indeterminate');
+});
+
+test('owner abandonment revokes both ends of a queued promotion before provisioning can finish', async t => {
+  const f = await setup(t), h = await f.start(false), instanceId = await f.create(h);
+  const first = await f.begin(h, instanceId), queued = await f.begin(h, instanceId);
+  const target = await f.invoke(h, h.root.coordinator, 'promote_queued_call', { callId: queued.callId, reason: 'Separate group' });
+  const instance = h.root.registry.instance(target.instanceId);
+  assert.equal(instance.pendingCall.oldCallId, queued.callId);
+  h.root.record.paused = true;
+  await abandon(h, queued.callId);
+  assert.equal(instance.pendingCall, undefined);
+  assert.equal(h.root.registry.callRecord(queued.callId).promotion, undefined);
+  assert.equal(h.root.registry.callRecord(queued.callId).status, 'cancelled');
+  assert.equal(h.root.registry.callRecord(first.callId).status, 'running');
+  assert.equal(h.root.record.moduleCalls.length, 2);
 });
 
 test('queued-only restore resumes exactly queued review once, never replays acknowledged Supervisor turn', async t => {
@@ -159,7 +282,7 @@ test('abandoning one uncertain call cannot unpause while another exact sibling r
   const first = await f.begin(live, firstId), second = await f.begin(live, secondId);
   const recovered = await f.crashAndRestore(live);
   assert.equal(recovered.host.delivered.length, 0);
-  const firstDecision = await f.invoke(recovered, recovered.root.coordinator, 'recover_root', { decision: 'abandon-call', callId: first.callId, reason: 'Abandon only first uncertain execution', confirmUserDecision: true });
+  const firstDecision = await abandon(recovered, first.callId);
   assert.equal(firstDecision.externalEffectsRolledBack, false);
   assert.equal(recovered.root.registry.callRecord(first.callId).status, 'indeterminate');
   assert.equal(recovered.root.registry.callRecord(second.callId).status, 'running');
@@ -167,7 +290,7 @@ test('abandoning one uncertain call cannot unpause while another exact sibling r
   const facts = await f.invoke(recovered, recovered.root.coordinator, 'inspect_recovery');
   assert.ok(facts.unconfirmedDeliveries.some(item => item.callId === second.callId));
   assert.equal(facts.canResumeQueued, false);
-  const secondDecision = await f.invoke(recovered, recovered.root.coordinator, 'recover_root', { decision: 'abandon-call', callId: second.callId, reason: 'User also abandons second uncertain call', confirmUserDecision: true });
+  const secondDecision = await abandon(recovered, second.callId);
   assert.equal(secondDecision.externalEffectsRolledBack, false);
   assert.equal(recovered.root.registry.callRecord(second.callId).status, 'indeterminate');
   assert.equal(recovered.root.record.paused, false);

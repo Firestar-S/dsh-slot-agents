@@ -448,6 +448,7 @@ export class SupervisionMonitor {
       requests: Math.max(0, task.budget.maxRequests - task.requests),
       ms: Math.max(0, task.budget.maxDurationMs - elapsed) };
   }
+  hasTask(taskId) { return own(this._tasks, taskId); }
   taskState(input) {
     const fields = readFields(input, ['taskId'], [], 'taskState');
     const taskId = requireText(fields.taskId, 'taskId');

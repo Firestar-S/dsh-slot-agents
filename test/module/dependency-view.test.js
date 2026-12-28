@@ -48,6 +48,21 @@ test('only Load fetches encoded exact GET once; structures preserve errors, limi
   assert.doesNotMatch(html, /<script>|<img |状态：有效/); assert.equal(view.requests.length, 1);
 });
 
+test('dependency relations distinguish aliases from positions and translate port diagnostics', async () => {
+  const edges = [['default'], ['default', 'worker'], ['module', 'child'], ['binding', 'child'], ['tools', 'echo']]
+    .map(([relation, position]) => ({ from: 'root', to: 'target', relation, position }));
+  const messages = ['Dependency port type is unavailable.', 'An authored port binding is invalid.', 'Reference has no native catalog kind.',
+    'An authored port map is invalid.', 'An authored port is invalid.', 'An authored interface is invalid.', 'An authored binding map is invalid.'];
+  const errors = messages.map(message => ({ key: 'root', message }));
+  const view = dependencyTestHarness({ request: async () => ({ ...dependencyTestData(), edges, errors }) });
+  await view.click();
+  const html = view.html();
+  for (const label of ['端口默认值引用</li>', '端口默认值引用 · 岗位：worker', '子模块引用 · 子模块别名：child', '子模块输入绑定 · 子模块别名：child',
+    '工具包引用 · 工具别名：echo', '无法确定端口类型', '端口绑定无效', '资产目录不支持此引用类型', '端口映射无效', '端口无效', '模块接口无效', '子模块输入绑定映射无效']) assert.ok(html.includes(label), label);
+  for (const message of messages) assert.ok(!html.includes(message));
+  assert.doesNotMatch(html, /岗位：(child|echo)|关系：(default|binding)/);
+});
+
 test('node events use exact typed reference and newest callback without recursive IO', async () => {
   const selected = [], view = dependencyTestHarness({ onSelect: () => assert.fail('old callback') }); await view.click();
   const retained = view.find('查看依赖 skill').props.onClick;

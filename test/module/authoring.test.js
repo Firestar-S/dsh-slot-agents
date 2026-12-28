@@ -1,6 +1,7 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, access, rm } from 'node:fs/promises';
+import { mkdtemp, access, rm, readFile, writeFile } from 'node:fs/promises';
+import { LayeredLibrary } from '../../src/module/layered-library.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ModuleAuthoring } from '../../src/module/authoring.js';
@@ -160,8 +161,48 @@ test('base preview returns structural diff against exact pin, never silently inh
   const draft = h.author.draft('documents', { ...document('notes'), text: 'Edited notes' }, {}, { base: exact(base) });
   const preview = await h.author.preview(draft.id);
   assert.deepEqual(preview.diff, [{ op: 'replace', path: '/text', previous: 'Document text', value: 'Edited notes' }]);
-  assert.equal(preview.baseFiles.available, false); assert.deepEqual(preview.files, []);
+  assert.equal(preview.baseFiles.available, true); assert.deepEqual(preview.files, []);
+  assert.equal(preview.baseFiles.files[0].path, 'notes.txt');
+  assert.equal(preview.valid, false); assert.equal(preview.fileDiff[0].op, 'remove');
   assert.throws(() => h.author.draft('documents', document('different'), {}, { base: exact(base) }), /Base package identity/);
+});
+
+test('incremental patches pin a verified shared base and preserve raw binary resources without exposing bytes', async () => {
+  const shared = await fixture(), local = await fixture();
+  const library = new LayeredLibrary({ workspace: local.workspace, globalLibrary: shared.library.store.root });
+  const author = new ModuleAuthoring({}, library, { authorizePublish: () => true });
+  const binary = Buffer.from([0, 255, 128, 65]);
+  const base = await shared.library.put('documents', document('binary'), { files: { 'bin/img': binary } });
+  const draft = await author.derivePatch('documents', { base: exact(base), patch: { title: 'Derived' } });
+  assert.deepEqual(draft.files, {});
+  const preview = await author.preview(draft.id);
+  assert.equal(preview.valid, true); assert.deepEqual(preview.fileDiff, []);
+  assert.equal(preview.files[0].bytes, binary.length);
+  const result = await author.publish(draft.id, { approvedBy: 'host:user', expectedHash: draft.contentHash });
+  assert.deepEqual(await readFile(join(result.packageRoot, 'bin/img')), binary);
+  assert.equal((await shared.library.latest('documents', 'binary')).hash, base.hash);
+  assert.equal((await local.library.latest('documents', 'binary')).hash, result.hash);
+});
+
+test('missing base resources, stale heads and discarded approvals fail closed', async () => {
+  const { library, author } = await fixture({ authorizePublish: () => true });
+  const base = await library.put('documents', document('old'), { files: { 'a.txt': 'old' } });
+  const input = { base: exact(base), patch: { title: 'Changed' } };
+  const draft = await author.derivePatch('documents', input);
+  const publish = () => author.publish(draft.id, { approvedBy: 'host:user', expectedHash: draft.contentHash });
+  await assert.rejects(author.derivePatch('documents', { ...input, patch: { id: 'other' } }), /cannot change/);
+  await assert.rejects(author.derivePatch('documents', { ...input, patch: JSON.parse('{"__proto__":{}}') }), /Unsafe patch/);
+  assert.equal((await author.preview(author.draft('documents', document('old')).id)).valid, false);
+  const update = await library.put('documents', { ...document('old'), title: 'Newer' });
+  await assert.rejects(publish(), /exact latest base/);
+  await assert.rejects(library.put('documents', draft.definition, { expectedHead: base.hash }), /head changed/);
+  assert.equal((await library.latest('documents', 'old')).hash, update.hash);
+  await writeFile(join(base.packageRoot, 'a.txt'), 'tampered');
+  const preview = await author.preview(draft.id);
+  assert.equal(preview.baseFiles.available, false); assert.equal(preview.valid, false);
+  await assert.rejects(publish(), /mismatch/);
+  author.discard(draft.id);
+  await assert.rejects(publish(), /pending/);
 });
 
 test('known-instance derivation preserves ports and clean structure but excludes sessions, calls and bindings', async () => {

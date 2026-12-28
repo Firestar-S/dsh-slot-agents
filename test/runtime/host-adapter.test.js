@@ -41,7 +41,7 @@ function harness({ created, setupCreated, permission = 'workspace-write' } = {})
     effects.push(dispose);
     return dispose;
   };
-  const visible = (agent) => {
+  const registrations = (agent) => {
     const state = contexts.get(agent);
     if (!state) return globals;
     const inherited = new Map(globals);
@@ -51,6 +51,10 @@ function harness({ created, setupCreated, permission = 'workspace-write' } = {})
       }
     }
     return new Map([...inherited, ...state.own]);
+  };
+  const visible = agent => {
+    const root = contexts.get(agent)?.root;
+    return root ? new Map(root.getAll(agent).map(t => [t.name, t])) : registrations(agent);
   };
   const makeAgent = (id, preset = 'safe') => {
     const state = { own: new Map(), guards: new Set(), restrictions: new Set(), sections: new Map(), preset };
@@ -75,7 +79,14 @@ function harness({ created, setupCreated, permission = 'workspace-write' } = {})
         schemas(scope) {
           return [...visible(scope).values()].map(({ name, description, parameters }) => ({ name, description, parameters }));
         },
-        get(name, scope) { return visible(scope).get(name); },
+        get(name, scope) { return state.root ? state.root.get(name, scope) : visible(scope).get(name); },
+        setRoot(root) {
+          assert.equal(state.root, undefined);
+          root.include({ get: (name, scope) => registrations(scope).get(name), getAll: scope => [...registrations(scope).values()] });
+          state.root = root;
+          emit('tools/change');
+          return () => { delete state.root; };
+        },
         restrict(filter) {
           assert.notDeepEqual(filter, {});
           assert.ok(Array.isArray(filter.allow));
@@ -163,7 +174,7 @@ test('explicit context excludes foreign schemas and optional runtime context; re
     agent.session.snapshotEvents = () => events;
   } });
   const adapter = new HostAdapter(h.ctx);
-  const strict = id => opts(h, 'Agent', { id, explicitContext: true });
+  const strict = id => opts(h, 'Agent', { id, explicitContext: true, tools: [tool('submit_result'), tool('material')] });
   const fresh = id => opts(h, 'Agent', { id, requireFreshSession: true });
   await adapter.createRole(fresh('ordinary'));
   events = [{ type: 'assistant/message' }];
@@ -172,16 +183,36 @@ test('explicit context excludes foreign schemas and optional runtime context; re
   await assert.rejects(adapter.createRole(strict('unsupported')), /cannot suppress/);
   h.ctx.agentPresets.composeFrom = child => {
     child.systemPrompt.suppressRuntimeContext = () => { active++; return () => { active--; }; };
+    child.tools.register(tool('preset_external'));
   };
   events = [{ type: 'user/message' }];
   await assert.rejects(adapter.createRole(strict('history')), /empty initial history/);
   events = [];
   const row = await adapter.createRole(strict('clean'));
   assert.equal(active, 1);
-  row.agent.ctx.tools.register(tool('SECRET'));
+  const { tools, state } = row.agent.ctx;
+  const remove = tools.register(tool('SECRET'));
+  assert.equal(row.ready, true);
+  assert.deepEqual(tools.getAll(row.agent).map(t => t.name), ['submit_result', 'material']);
+  assert.equal(tools.get('SECRET', row.agent), undefined);
+  await assert.rejects(execute(row, 'SECRET'));
+  remove();
+  adapter.setSubmissionOnly(row, true);
+  assert.deepEqual(tools.getAll(row.agent).map(t => t.name), ['submit_result']);
+  assert.equal(tools.get('material', row.agent), undefined);
+  adapter.setSubmissionOnly(row, false);
+  assert.equal(tools.get('material', row.agent), state.own.get('material'));
+  state.own.set('material', tool('material'));
+  h.emit('tools/change');
+  assert.equal(tools.get('material', row.agent), undefined);
   assert.equal(row.ready, false);
-  assert.match(row.error.message, /foreign tool schemas/);
-  assert.doesNotMatch(row.error.message, /SECRET/);
+  assert.match(row.error.message, /schema mismatch/);
+  const leaked = await adapter.createRole(strict('bad-host'));
+  leaked.agent.ctx.tools.getAll = () => [tool('SECRET')];
+  h.emit('tools/change');
+  assert.equal(leaked.ready, false);
+  assert.match(leaked.error.message, /foreign tool schemas/);
+  assert.doesNotMatch(leaked.error.message, /SECRET/);
   await adapter.dispose();
   assert.equal(active, 0);
 });

@@ -36,10 +36,11 @@ export class CallService {
     }
   }
   /** Validation-only call preparation. Never creates a call, task or delivery. */
-  async prepareCall(root, member, { instanceId, objective, inputs = {}, constraints = [], acceptance = [], taskIds, readOnly = false, authorization = {}, isolation }) {
+  async prepareCall(root, member, { instanceId, objective, inputs = {}, constraints = [], acceptance = [], taskIds, readOnly = false, authorization = {}, isolation }, reservation) {
     if (typeof readOnly !== 'boolean') throw new Error('call_module readOnly must be boolean');
     const ownerId = this.ports.owner(root, member), instance = root.registry.instance(instanceId, ownerId);
-    if (instance.pendingCall && !instance.startingPendingCall) {
+    // Only the queue holds the live record. A persisted starting flag is never a grant.
+    if (instance.pendingCall !== reservation?.pending) {
       throw new Error('Promotion is already starting a call for this instance; wait for promotion-ready instead of dispatching another call');
     }
     if (Object.keys(instance.module.interface.inputs ?? {}).length === 0 &&
@@ -47,10 +48,20 @@ export class CallService {
       throw new Error(`Module ${instance.alias} declares no call inputs; unknown input(s): ${Object.keys(inputs).join(', ')}. Put the content in objective or constraints instead of inputs`);
     }
     await this.assertObjectiveRefs(root, objective, constraints);
+    if (reservation) {
+      const { source, pending } = reservation;
+      if (source.isolation !== undefined || pending.isolation !== undefined || isolation !== undefined) throw new Error('Cannot promote an isolated call');
+      readOnly ||= source.readOnly === true || pending.readOnly === true;
+      authorization = source.authorization ?? {};
+    }
     // Validate and resolve every referenced input before acquiring an active call
     // slot or creating a ledger task. This includes ports not consumed by entry:
     // a later worker must not discover a fabricated reference after approval.
     const selectedInputs = normalizeBindings(instance.module.interface.inputs, inputs, { binding: 'call', instanceBindings: instance.bindings });
+    if (instance.module.parallelRead) {
+      if (!selectedInputs.material?.value?.trim() || Object.keys(authorization).length) throw new Error('parallelRead requires nonempty inline material without grants');
+      readOnly = true;
+    }
     isolation = normalizeIsolation(isolation, instance.module, { requireHash: false });
     if (isolation?.contextMode === 'explicit') {
       readOnly = true;
@@ -89,6 +100,11 @@ export class CallService {
   async commitCall(root, member, prepared) {
     const { ownerId, instance, objective, inputs, constraints, acceptance, taskIds, readOnly, authorization, entryAgent, projected, compositionAlias } = prepared;
     const call = root.registry.beginCall(instance.id, ownerId, { objective, inputs, constraints, acceptance, parentCallId: member.assignment?.callId ?? null, readOnly, authorization, isolation: prepared.isolation });
+    if (prepared.reservation) {
+      const { pending, handoff } = prepared.reservation;
+      pending.targetCallId = call.id; // a crash after this point must never start a second replacement
+      if (handoff) root.registry.callRecord(call.id).handoff = handoff;
+    }
     root.context?.link('call', call.id, this.ports.linkTargets(root, member, taskIds));
     const task = await this.ports.task(root, ownerId, entryAgent ? ROLE.Agent : ROLE.Supervisor, objective, { instanceId: instance.id, callId: call.id, contractHash: call.contractHash,
       definitionHash: instance.definitionHash, moduleRef: instance.moduleRef, inputs: call.inputs, outputContract: call.outputContract }, { constraints, acceptance });
@@ -139,8 +155,12 @@ export class CallService {
     const status = review?.status === 'awaiting-review' ? review.status : actual.status;
     return { callId: call.id, instanceId: call.instanceId, status };
   }
-  async call(root, member, spec) {
-    const prepared = await this.prepareCall(root, member, spec);
+  async call(root, member, spec, reservation) {
+    const prepared = await this.prepareCall(root, member, spec, reservation);
+    if (reservation) {
+      reservation.validate(); // after async projection, immediately before acquiring the call slot
+      prepared.reservation = reservation;
+    }
     this.ports.assertChildCallCapacity(root, member, 1);
     if (member.role === ROLE.Supervisor) return (await this.commitBatch(root, member, [prepared]))[0];
     return this.commitCall(root, member, prepared);
@@ -162,8 +182,15 @@ export class CallService {
     }
     return { status: 'launched', calls: await this.commitBatch(root, member, prepared) };
   }
-  async commitBatch(root, member, prepared) {
-    const batch = stageChildCalls(root, member.assignment.callId, prepared);
+  async replaceReader(root, member, spec, replacement) {
+    this.ports.assertChildCallCapacity(root, member, 1);
+    const instance = root.registry.instance(spec.instanceId, member.id);
+    const batch = stageChildCalls(root, member.assignment.callId, [{ instance }], replacement);
+    const prepared = await this.prepareCall(batch.root, member, spec);
+    if (prepared.compositionAlias !== replacement.alias) throw new Error('Reader alias mismatch');
+    return this.commitBatch(root, member, [prepared], batch);
+  }
+  async commitBatch(root, member, prepared, batch = stageChildCalls(root, member.assignment.callId, prepared)) {
     const calls = [];
     for (const item of prepared) calls.push(await this.commitCall(batch.root, member, item));
     batch.publish();

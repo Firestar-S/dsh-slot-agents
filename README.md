@@ -16,10 +16,10 @@
 
 ```sh
 # 从 npm 安装
-dsh plugin --profile demo add dsh-slot-agents@0.9.0
+dsh plugin --profile demo add dsh-slot-agents@0.10.0
 
 # 拿到本地安装包后，在下载目录执行
-dsh plugin --profile demo add ./dsh-slot-agents-0.9.0.tgz
+dsh plugin --profile demo add ./dsh-slot-agents-0.10.0.tgz
 
 # 开发试用：替换为本机源码目录的绝对路径
 dsh plugin --profile demo add /absolute/path/to/dsh-slot-agents
@@ -71,6 +71,14 @@ Q：多Agent协同后是否会带来缓存命中率下降的问题，导致费�
 - Web 工作台：任务看板、任务详情、实例分组、内部调用明细、请求待办、资产草稿的人类批准入口。
 - 工作区资料库：module、skill、document、tool 使用不可变版本；任务运行记录与可复用资产分开保存。
 
+### 长任务协作（当前源码）
+
+- 明确续作且任务归属唯一时，Coordinator 可用 `call_module` 的 `continuation: true`。单凭组名不绑定任务；同轮涉及多任务时先明确归属再派发。
+- Supervisor 可用 `publish_preview` 提前交付已登记的工作区预览，不结束调用；报告可附 `verificationGap` 和 `nextAction`。预览、正式通过、用户定稿是不同事件。工作台可以复制预览路径，不自动执行文件。
+- Reviewer 仍执行统一的 pre/post 审阅。可按审阅范围抽查文本与相关反馈，不能凭二进制文件存在就声称检查了画面或演出节奏。必要证据不足时请求补证。
+- 同一任务、同一原组的排队项若必须等待前项通过验收，用 `promote_queued_call` 指定 `waitForAcceptedCallId`。新组就绪不等于立即开工。拒绝、暂停、关联异常时请先检查原调用，勿重复派发。事件量提醒不是模型窗口上限，也不会自动换组。
+- 放弃不确定调用或投递须在工作台预览影响并由用户确认；过期后重新预览。不会回滚外部效果。不要对有未结接替的记录使用旧版写端。
+- 修改现有资产时用当前精确 `base` 与 `draft_asset.patch`（JSON Merge Patch：对象合并、数组替换、null 删除字段），核对附件和权限差异后人工发布。完整定义与 patch 二选一。
 
 ## 可选：独立首读和原始交付引用
 
@@ -93,6 +101,29 @@ Q：多Agent协同后是否会带来缓存命中率下降的问题，导致费�
 - 首读完成后，调用者先 `accept_output` 验收，再从 `inspect_call.resultRefs` 选取引用，后续调用传 `isolation: {resultRefs: [{callId: "首读调用 ID"}], materials: ["成品/第三场", "设计/解释.txt"]}`。入口 Agent 用 `callId`，受监督的原始工作另指定 `taskId`。只接收同一调用者拥有的成功、已验收交付，最多 16 项；可指定 `resultHash`，省略则派发时固定。下游在 `inputs.deliveries` 获取账本结构化原件，不是 Supervisor 转述或内部推理。原件不可取或摘要不符则拒绝，不用汇总替代。每次独立调用新开会话，阶段间靠引用衔接，不自动开放其他历史或附件文件。
 
 范围由可信派发者选择，不是用户级安全授权。调用者仍需审查目标、契约、获准文本和文件名是否暗示答案。哈希固定交付数据，不冻结路径所指的文件；需同版复核时使用不可变材料副本。宿主必要约束仍保留，插件不能排除第三方中间件注入或防御恶意并发文件系统替换；不等同于操作系统沙箱。停止使用时，新调用省略该选项即可，已有受限调用不可降级。
+
+### 严格双读：让两位读者先独立看同一版文字
+
+适合需要保留不同观点的短文本。**这不是两张赞成票**：读者分别给出观察，主管判断各自是否有依据；最后的取舍仍由人决定。普通模块不启用此流程，也不需要改定义。
+
+在本包目录运行以下命令，把路径换成**试用工作区的资产库目录**。第一行只预检，第二行才发布 `parallel-read-reader` 和 `parallel-read` 两个模块，不启动模型。已有同内容模块会复用，同名冲突会停止；两次写入不是跨包事务，中途失败可核对后重跑。
+
+```sh
+node scripts/seed-parallel-read.mjs --destination-library /path/to/workspace/library
+node scripts/seed-parallel-read.mjs --destination-library /path/to/workspace/library --apply
+```
+
+在已加载此版插件的 Slot Agents 会话中，可直接给 Coordinator 这句话：
+
+> 使用 parallel-read 模块，对下面的文字做双人独立首读。把冒号后的原文逐字放入 inputs.material，对照两份观察的依据与分歧，不替我定稿：窗台上放着一张折好的纸。风吹过，纸的一角轻轻抬起，又落了下去。
+
+Coordinator 取得确切模块引用，按原流程 `instantiate_module`，就绪后 `call_module`（必填 `instanceId`、`objective`、`inputs.material`）。现有工作台展开**内部执行明细**，父调用卡显示验收数、各路轮次和材料指纹前 12 位；`inspect_call` 的 `parallelRead` 可查完整指纹和当前两路调用 ID。这里没有新审批按钮。
+
+1. 程序按模块 `parallelRead.objective` 自动建组并一次提交两份派单。实例和调用仍走原有审签，审签通过后才启动读者，不保证同时开始。两个读者各用全新只读会话，只收到统一阅读要求、输出契约和相同的内联文字；不转发父目标、另一份结果或驳回理由。指纹是规范化输入绑定的 SHA-256，不是文件哈希。首版不读取路径，也不保证调用方转录前的原文未变。
+2. 主管逐份 `accept_output`。若必须重读，在驳回时传 `decision: "reject"`、非空 `reason` 和 `retry: true`。两路**合计一次**，只重做该路，换新会话和调用 ID，原记录留存。直接拒绝则停止并向 Coordinator 上报；不能追加次数。可取消该父调用或用 `resolve_request` 的 `decision: "cancel"` 收尾。审签失败、读者受阻或缺少新会话时不能拿单份结果冒充双读。
+3. 两份当前原件均通过主管验收并与账本一致，才允许提交对照。两份原件自动附在报告上，再经独立复核，交回 Coordinator 待验收。改材料须另开父调用，不能沿用旧验收。会话隔离不保证不同模型、不同结论，也不替代人工核查。
+
+自定义组合可参考 `scripts/seed-parallel-read.mjs`。仅支持 Coordinator 直接拥有的三岗位父组（Supervisor、Reviewer、Provisioner），`gated` 审签、非 `aggressive` 策略、允许委派、深度和并发子调用上限均至少 2。两个精确引用的单 Agent 叶子各预留常驻与临时席位，`maxAgents` 和 `maxSubordinates` 均至少 2。父子均只消费一个必填、无默认值的调用期字符串 `material`，两条接线均直接来自父输入，不挂业务工具或固定资源。请检查模块的阅读要求与输出契约，避免暗示答案。
 
 ## 增加自己的工具
 

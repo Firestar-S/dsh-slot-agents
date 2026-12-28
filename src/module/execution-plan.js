@@ -25,8 +25,8 @@ export function createExecutionPlan(input, toolRegistry = defaultToolRegistry) {
     for (const tool of allowed) if (!toolRegistry.has(tool) && !Object.hasOwn(module.tools, tool)) throw new Error(`Unknown tool implementation ${tool} at ${name}`);
     positions[name] = { ...clone(spec), id: name, prompt: spec.context };
   }
-  if (!roles[ROLE.Agent]) throw new Error('A module requires at least one Agent position');
   const entryRole = positions[module.entry].role;
+  if (!roles[ROLE.Agent] && !(module.parallelRead && entryRole === ROLE.Supervisor && !roles[ROLE.Coordinator])) throw new Error('A module requires at least one Agent position');
   if (!isEntryRole(entryRole)) throw new Error('Invalid module execution entry');
   // A supervised team needs its governance ring; a leaf module is a single
   // Agent entry and carries no planning, review or provisioning seats.

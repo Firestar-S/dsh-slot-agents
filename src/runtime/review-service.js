@@ -4,6 +4,7 @@ import { defaultToolRegistry } from '../core/tool-registry.js';
 import { moduleLimits } from '../module/spec.js';
 import { policyApprovalFor, stageOf } from '../module/review-policy.js';
 import { agentToolDefinitions } from './agent-tools.js';
+import { reviewMaterials } from './review-materials.js';
 
 const token = task => ({ revision: task.revision, hash: task.hash });
 /** Host-authored capability data, not another role's context or an authority grant. */
@@ -109,6 +110,8 @@ export class ReviewService {
         note: 'Instantiate review covers the exact module reference, bindings, composition and depth/seat limits only. The child objective/constraints/acceptance are carried by the call that invokes the instance; their absence on the instance definition is not objective-drift or constraint-violation.',
       } } : {}),
       stage: stageOf(assignment.operation),
+      userFeedback: root.context?.feedbackForCall?.(call.id) ?? [],
+      ...(assignment.operation === 'report' ? { reviewMaterials: reviewMaterials(root, call, definition.context) } : {}),
       inputsSummary: this.inputsSummary(root, task, target),
       progressLedger: this.progressLedger(root, call),
       ...(divergence ? { divergence } : {}),

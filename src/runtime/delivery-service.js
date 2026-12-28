@@ -5,6 +5,7 @@ import { createInteraction, projectInteraction } from '../module/interaction.js'
 import { clone } from '../store/canonical.js';
 import { assignmentView } from './model-projection.js';
 import { resolveResultRefs } from './result-reference.js';
+import { parallelReadView } from './parallel-read.js';
 
 const token = task => ({ revision: task.revision, hash: task.hash });
 
@@ -37,7 +38,8 @@ export class DeliveryService {
     this.enqueue(root, member, { ...assignment, taskId: bound.id, ...token(bound) }, payload, 'call', { id: bound.ownerId, role: root.ledger.getActor(bound.ownerId).role });
   }
   async flushQueuedDeliveries(root) {
-    for (const delivery of root.record.deliveries.filter(item => item.state === 'queued')) {
+    const queued = root.record.deliveries.filter(item => item.state === 'queued');
+    for (const delivery of queued) {
       const member = this.ports.member(delivery.sessionId);
       if (!member || member.busy) continue;
       if (delivery.callId) {
@@ -46,6 +48,15 @@ export class DeliveryService {
         if (call.status === 'paused' || call.status === 'cancel-requested') continue;
       }
       const a = delivery.assignment;
+      const requestId = delivery.payload?.inputs?.request?.requestId;
+      if (a.purpose === 'call' && requestId && member.role === ROLE.Supervisor) {
+        const request = root.record.requests?.find(item => item.id === requestId);
+        if (request?.ownerCallId === delivery.callId && request.to === member.id) {
+          if (request.status !== 'open') { delivery.state = 'cancelled'; continue; }
+          if (root.record.userPaused || root.record.deliveries.some(other => ['sent', 'unconfirmed'].includes(other.state) &&
+            other.payload?.inputs?.request?.requestId === requestId)) continue;
+        }
+      }
       if (a.purpose === 'review' && a.targetCallId) {
         try {
           if (CALL_TERMINAL.has(root.registry.callRecord(a.targetCallId).status)) {
@@ -72,6 +83,15 @@ export class DeliveryService {
         if (task.status === 'dispatched') await root.ledger.start(member.id, a.taskId, token(task));
         else if (task.status !== 'running' || task.dispatch?.agentId !== member.id) throw new Error('Delivery is not assigned runnable work');
       }
+      if (member.role === ROLE.Supervisor && a.callId && root.registry.callRecord(a.callId).parallelRead) {
+        const offset = root.record.deliveries.length;
+        if (await this.ports.advanceReaders(root, member, delivery)) {
+          // A drained FIFO call can start on the last flush of a kick. Give
+          // its new reviews the same opportunity as a normal dispatch.
+          queued.push(...root.record.deliveries.slice(offset).filter(item => item.state === 'queued'));
+          continue;
+        }
+      }
       // Submission-only applies to the exact delivery; reconcile the Host lockdown
       // before sending so a normal delivery always restores business tools.
       const submissionOnly = a.submissionOnly === true;
@@ -93,7 +113,11 @@ export class DeliveryService {
       const peerMessages = member.role === ROLE.Reviewer || member.explicitContext ? [] : (root.record.peerMessages ?? []).filter(message => message.toSessionId === member.id && !message.deliveredAt);
       for (const message of peerMessages) message.deliveredAt = Date.now();
       const request = delivery.payload?.inputs?.request;
+      const parent = member.role === ROLE.Supervisor && a.callId && root.registry.callRecord(a.callId);
+      const reading = parent?.parallelRead && parallelReadView(root.record, parent);
       this.ports.send(root, member.row, delivery.envelope.header.from.id, { ...projectInteraction(delivery.envelope),
+        ...(reading ? { parallelRead: reading, material: parent.inputs.material.value, constraints: parent.constraints,
+          acceptance: parent.acceptanceCriteria, outputContract: parent.outputContract } : {}),
         ...(!member.explicitContext && member.role !== ROLE.Reviewer && position?.context ? { positionContext: position.context } : {}),
         ...(peerMessages.length ? { peerData: peerMessages.map(({ id, fromInstanceId, text }) => ({ id, fromInstanceId, text, authority: 'data-only' })) } : {}),
         ...(request ? { requestReminder: { requestId: request.requestId ?? request.id ?? null,

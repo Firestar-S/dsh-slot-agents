@@ -32,9 +32,9 @@ export class LayeredLibrary extends AssetLibrary {
   get(kind, id, revision) {
     return this.#lookup(() => super.get(kind, id, revision), lib => lib.get(kind, id, revision));
   }
-  resolve(kind, reference) {
+  resolve(kind, reference, options) {
     const ref = normalizeExactRef(reference);
-    return this.#lookup(() => super.get(kind, ref.id, ref.revision), lib => lib.resolve(kind, ref), ref.hash);
+    return this.#lookup(() => super.get(kind, ref.id, ref.revision, options), lib => lib.resolve(kind, ref, options), ref.hash);
   }
   async list(kind) {
     const local = await super.list(kind);

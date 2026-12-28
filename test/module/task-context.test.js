@@ -56,14 +56,59 @@ test('finished turn does not automatically archive; follow-up can select active 
   assert.equal(h.context.active().length, 1);
   assert.equal(h.context.current()[0], a);
 });
-test('a user message naming exactly one active instance continues that task', () => {
+test('an alias alone is not a continuation; explicit continuation binds its unique active task', () => {
   const h = fixture(); h.turn(1, 'BUILD CHECKER'); const a = h.context.current()[0]; h.emit('turn/end', { turn: 1 });
   h.context.task(a).instanceIds = ['instance-a'];
   h.record.moduleInstances = [{ id: 'instance-a', alias: 'checker-a', status: 'idle' }];
   h.turn(2, '让 checker-a 检查 sum_check2');
+  assert.notDeepEqual(h.context.current(), [a]);
+  h.context.continueInstance('instance-a');
   assert.deepEqual(h.context.current(), [a]);
   assert.equal(h.context.active().length, 1);
   assert.equal(h.context.state.tasks.length, 1);
+});
+
+test('multi-project selection keeps archive provenance, separates dispatch and refuses late additions', () => {
+  const h = fixture();
+  const [a,b,c] = ['A','B','C'].map((label, i) => {
+    h.turn(i+1,label); h.context.link('instance', label); h.emit('turn/end',{}); return h.context.current()[0];
+  });
+  h.turn(4,'mixed private feedback'); h.context.select(a); h.context.select(b);
+  assert.deepEqual(h.context.state.turns.at(-1).taskIds,[a,b]);
+  h.context.continueInstance('A'); h.context.link('call','A1'); h.context.markDispatch();
+  assert.throws(() => h.context.select(c), /before dispatch/);
+  h.context.continueInstance('B'); h.context.link('call','B1');
+  assert.deepEqual(h.context.forCall('A1'),[a]); assert.deepEqual(h.context.forCall('B1'),[b]);
+  h.emit('turn/end',{});
+  h.context.apply(h.session,h.context.plan(h.session,a,h.events),h.events,{turn:5,step:1});
+  assert.doesNotMatch(JSON.stringify(h.events),/mixed private feedback/);
+  assert.deepEqual(h.context.state.turns.at(-1).taskIds,[b]);
+});
+
+test('archived, ambiguous, cancelled and conflicting continuations cannot silently rebind', () => {
+  const h = fixture();
+  h.turn(1,'A'); const a = h.context.current()[0]; h.context.link('instance','i'); h.emit('turn/end',{});
+  h.turn(2,'B'); const b = h.context.current()[0]; h.context.link('instance','i'); h.context.link('instance','ib'); h.emit('turn/end',{});
+  h.turn(3,'continue'); const before = h.context.current();
+  assert.throws(() => h.context.continueInstance('i'), /Ambiguous/); assert.deepEqual(h.context.current(),before);
+  h.context.select(a); assert.throws(() => h.context.continueInstance('ib'), /conflicting/);
+  h.context.task(b).state='archived'; assert.throws(() => h.context.select(b),/Archived/);
+  h.context.task(a).control={cancelledAt:1}; assert.throws(() => h.context.continueInstance('i'), /Cancelled/);
+});
+
+test('review excerpts are bounded Host user text only, never mixed, relayed, archived or persisted in the routing index', () => {
+  const h=fixture(); const ctx = new TaskContext(h.record, { events: () => h.events });
+  h.turn(1,'first'); const a=ctx.current()[0]; ctx.link('call','call'); h.emit('turn/end',{});
+  for (let n=2;n<5;n++) { h.turn(n,'PRIVATE'+n+'🌟'.repeat(500)); ctx.select(a); h.emit('turn/end',{}); }
+  h.turn(5,'MIXED'); const b=ctx.current()[0]; ctx.state.turns.at(-1).taskIds.push(a); h.emit('turn/end',{});
+  ctx.message('reply',[a]); h.emit('turn/start',{turn:6});
+  h.emit('user/message',{id:'reply', role:'user',source:{kind:'agent-message'},content:[{type:'text',text:'RELAY'}]});
+  const data=ctx.feedbackForCall('call');
+  assert.deepEqual(data.map(x=>x.messageId),['user-2','user-3','user-4']);
+  assert.ok(data.every(x=>x.taskId===a && [...x.excerpt].length===360 && x.truncated));
+  assert.doesNotMatch(JSON.stringify(h.record),/PRIVATE|MIXED|RELAY/);
+  ctx.task(a).state='archived'; assert.deepEqual(ctx.feedbackForCall('call'),[]);
+  ctx.task(b).callIds=['call']; assert.deepEqual(ctx.feedbackForCall('call'),[]);
 });
 
 test('a message naming no active instance stays a new provisional task', () => {

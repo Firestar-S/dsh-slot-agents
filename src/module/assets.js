@@ -57,8 +57,8 @@ export class AssetLibrary {
     if (!normalize) throw new Error(`Unknown asset kind ${kind}`);
     return this.store.put(kind, normalize(body), options);
   }
-  async get(kind, id, revision) {
-    return this.#read(kind, () => this.store.get(kind, id, revision));
+  async get(kind, id, revision, options) {
+    return this.#read(kind, () => this.store.get(kind, id, revision, options));
   }
   async latest(kind, id) {
     return this.#read(kind, () => this.store.latest(kind, id));
@@ -69,9 +69,9 @@ export class AssetLibrary {
     const entry = await read();
     return { ...entry, body: normalize(entry.body) };
   }
-  async resolve(kind, reference) {
+  async resolve(kind, reference, options) {
     const ref = normalizeExactRef(reference);
-    const entry = await this.get(kind, ref.id, ref.revision);
+    const entry = await this.get(kind, ref.id, ref.revision, options);
     if (entry.hash !== ref.hash) throw new Error(`${kind} package digest mismatch`);
     return entry;
   }

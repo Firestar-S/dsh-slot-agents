@@ -9,6 +9,7 @@ export const SPEC_VERSION = 1;
 export const DEFAULT_LIMITS = Object.freeze({
   maxReviewRounds: 3, maxPlanRevisions: 3, maxSubordinates: 7, maxAgents: 16, maxAgentDepth: 4,
   stallTimeoutMs: 180000, maxContextEvents: 400, maxActiveChildCalls: 4, delegateSupervisor: false,
+  maxTokens: 500000, maxRequests: 100, maxDurationMs: 3600000,
   // L2 final verification is on by default. `strict` never auto-approves, while
   // `standard` lets deterministic low-risk provisioning (hire/release) skip the
   // model Reviewer; `aggressive` additionally allows exact composition and
@@ -86,7 +87,8 @@ function position(value, label) {
   return result;
 }
 
-const LIMIT_RANGES = [['maxReviewRounds', 1, 20], ['maxPlanRevisions', 0, 10], ['maxSubordinates', 1, 64], ['maxAgents', 1, 128], ['maxAgentDepth', 1, 16], ['stallTimeoutMs', 30000, 3600000], ['maxContextEvents', 50, 10000], ['maxActiveChildCalls', 1, 16]];
+const LIMIT_RANGES = [['maxReviewRounds', 1, 20], ['maxPlanRevisions', 0, 10], ['maxSubordinates', 1, 64], ['maxAgents', 1, 128], ['maxAgentDepth', 1, 16], ['stallTimeoutMs', 30000, 3600000], ['maxContextEvents', 50, 10000], ['maxActiveChildCalls', 1, 16],
+  ['maxTokens', 500000, Number.MAX_SAFE_INTEGER], ['maxRequests', 1, Number.MAX_SAFE_INTEGER], ['maxDurationMs', 1, Number.MAX_SAFE_INTEGER]];
 const REVIEW_MODES = ['gated', 'verify-only', 'off'];
 const REVIEW_POLICIES = ['strict', 'standard', 'aggressive'];
 /**
@@ -126,6 +128,7 @@ export function moduleLimits(input) {
 function inheritedModule(value) {
   const metadata = identity(value, MODULE_FORMAT);
   const result = { format: metadata.format, version: metadata.version, id: metadata.id, extends: normalizeExactRef(value.extends, 'ModuleSpec.extends') };
+  if (own(value, 'parallelRead')) result.parallelRead = parallelRead(value.parallelRead);
   for (const key of ['title', 'description', 'tags']) if (own(value, key)) result[key] = metadata[key];
   if (own(value, 'interface')) {
     checkKeys(value.interface, ['inputs', 'outputs'], 'interface'); result.interface = {};
@@ -180,12 +183,20 @@ function normalizeModuleTools(tools) {
   return tools;
 }
 
+function parallelRead(value) {
+  checkKeys(value, ['objective'], 'parallelRead');
+  const objective = text(value.objective, 'parallelRead.objective').trim();
+  assert(objective && objective.length <= 1024, 'parallelRead requires a neutral objective of 1–1024 characters');
+  return { objective };
+}
+
 /** Definition normalization is intentionally independent of libraries and runtime. */
 export function normalizeModuleSpec(input) {
   const value = clone(input);
-  checkKeys(value, [...identityKeys, 'interface', 'positions', 'entry', 'uses', 'wiring', 'limits', 'tools', 'extends'], 'ModuleSpec');
+  checkKeys(value, [...identityKeys, 'interface', 'positions', 'entry', 'uses', 'wiring', 'limits', 'tools', 'extends', 'parallelRead'], 'ModuleSpec');
   if (value.extends != null) return inheritedModule(value);
   const result = identity(value, MODULE_FORMAT);
+  if (own(value, 'parallelRead')) result.parallelRead = parallelRead(value.parallelRead);
   checkKeys(value.interface ?? {}, ['inputs', 'outputs'], 'interface');
   result.interface = { inputs: normalizePorts(value.interface?.inputs ?? {}, 'interface.inputs'), outputs: normalizePorts(value.interface?.outputs ?? {}, 'interface.outputs') };
   assert(object(value.positions) && Object.keys(value.positions).length > 0, 'positions must be a nonempty object');

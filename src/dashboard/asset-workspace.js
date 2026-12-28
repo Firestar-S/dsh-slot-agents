@@ -70,10 +70,11 @@ export function AssetWorkspace({ rootId, request, onError, toolsOnly = false }) 
     if (!preview || preview.rootId !== rootId || !preview.valid || !/^[a-f0-9]{64}$/.test(preview.contentHash ?? '')) throw new Error('请先打开通过校验的待批准草稿');
     const confirm = globalThis.window?.confirm ?? globalThis.confirm;
     if (typeof confirm !== 'function') throw new Error('发布需要可用的人工确认对话框');
+    if (preview.reviewHash && !confirm.call(globalThis.window ?? globalThis, `已核对以下 ${preview.risks.length} 项敏感变更，确认继续？\n${preview.risks.slice(0, 8).map(risk => risk.path).join('\n')}\n请核查原文、工具权限、审核规则和附件差异。`)) return;
     if (!confirm.call(globalThis.window ?? globalThis, `批准并发布${saAssetKindLabel(preview.kind)}「${preview.definition.id}」吗？\n草稿：${preview.draftId}\n精确内容哈希：${preview.contentHash}\n发布不会执行代码。`)) return;
     setBusy(true); setError('');
     try {
-      await request('/publish', { rootId, draftId: preview.draftId, expectedHash: preview.contentHash });
+      await request('/publish', { rootId, draftId: preview.draftId, expectedHash: preview.contentHash, reviewedRisks: preview.reviewHash });
       setPreview(null);
       await loadDrafts();
       await browse();
@@ -116,15 +117,17 @@ export function AssetWorkspace({ rootId, request, onError, toolsOnly = false }) 
     toolsOnly ? null : h('p', { className: 'sa-muted' }, '草稿由 Coordinator/Supervisor 或程序产生；人类只批准/拒绝。这里不创建、不编辑、不执行资产。'),
     h('div', { className: 'sa-workbench-toolbar' },
       toolsOnly ? h('strong', null, '独立工具包') : h('select', { 'aria-label': '资产类型', value: kind, disabled: busy, onChange: event => browse(event.target.value, '') }, ...ASSET_KINDS.map(value => h('option', { key: value, value }, saAssetKindLabel(value)))),
-      h('input', { type: 'search', 'aria-label': '搜索资产', value: query, onChange: event => setQuery(event.target.value), placeholder: '按标题、id 或标签搜索' }),
-      assetButton('搜索', () => browse(), busy || !rootId)),
+      h('input', { type: 'search', 'aria-label': '搜索资产', value: query, disabled: busy, onChange: event => setQuery(event.target.value), placeholder: '按标题、id 或标签搜索',
+        onKeyDown: event => { if (event.key === 'Enter' && !event.nativeEvent?.isComposing && rootId && !busy) { event.preventDefault(); browse(); } } }),
+      assetButton('搜索', () => browse(), busy || !rootId),
+      query ? assetButton('清除搜索', () => browse(kind, ''), busy || !rootId) : null),
     error ? h('p', { className: 'sa-alert sa-alert-error', role: 'alert' }, error) : null,
     listing && listing.coverage?.complete !== true ? h('p', { className: 'sa-alert', role: 'status' }, '目录覆盖不完整，未列出的条目不一定不存在。') : null,
     ...(listing?.errors ?? []).map((item, index) => h('p', { key: index, className: 'sa-muted' }, item.message ?? assetStringify(item))),
     h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(min(100%, 310px),1fr))', gap: '14px', alignItems: 'start' } },
       h('section', { className: 'sa-card', 'aria-label': '资产目录' },
         h('h3', { className: 'sa-card-sub' }, `目录 · ${entries.length}`),
-        entries.length ? null : h('div', { className: 'sa-empty' }, '没有匹配的资产。'),
+        entries.length ? null : h('div', { className: 'sa-empty', role: 'status' }, busy ? '正在读取目录…' : error ? '目录未能加载，请重新搜索。' : '没有匹配的资产。'),
         ...entries.map(card => h('div', { className: 'sa-row', key: `${card.id}@${card.revision}:${card.hash}` },
           h('div', { className: 'sa-row-main' },
             h('div', { className: 'sa-row-title' }, card.title ?? card.id, card.scope === 'global' ? ' · 全局（只读）' : ' · 工作区'),
@@ -139,7 +142,7 @@ export function AssetWorkspace({ rootId, request, onError, toolsOnly = false }) 
             h('summary', null, '模块引用示例 · 锁定此版本'),
             h('p', { className: 'sa-muted' }, '将以下片段合并到模块定义；将 worker 替换为目标岗位，保持两处别名一致。仅引用已审查的可信程序。'),
             h('pre', { className: 'sa-code' }, assetStringify(packageToolExample(selected)))) : null,
-          detail?.scope === 'global' ? h('p', null, '全局资料库只读') : h('div', { className: 'sa-top-actions' }, assetButton('删除此版本（移入回收区）', quarantineSelected, busy || !detail))) : h('div', { className: 'sa-empty' }, '从左侧选择一个资产。'),
+          detail?.scope === 'global' ? h('p', null, '全局资料库只读') : h('div', { className: 'sa-top-actions' }, assetButton('删除此版本（移入回收区）', quarantineSelected, busy || !detail))) : h('div', { className: 'sa-empty' }, '在目录中选择「查看」以读取资产详情。'),
         page ? h('div', null, h('pre', { className: 'sa-code', style: { maxHeight: '40vh' } }, page.content),
           h('div', { className: 'sa-pager' }, assetButton('上一页', () => select(selected, Math.max(0, page.offset - 4000)), busy || page.offset === 0),
             h('span', { className: 'sa-muted' }, `${page.offset} / ${page.total} 字符`), assetButton('下一页', () => select(selected, page.nextOffset), busy || page.nextOffset === null))) : null,
@@ -158,7 +161,10 @@ export function AssetWorkspace({ rootId, request, onError, toolsOnly = false }) 
           h('div', { className: 'sa-card-sub' }, `${saAssetKindLabel(preview.kind)} · ${preview.definition?.id ?? ''}`),
           h('dl', { className: 'sa-kv' }, h('dt', null, '精确内容哈希'), h('dd', null, preview.contentHash)),
           h('p', { role: preview.valid ? 'status' : 'alert', className: preview.valid ? 'sa-muted' : 'sa-alert sa-alert-error' }, preview.valid ? '检查已通过，仍需人工明确批准。' : '草稿无效或存在未解析的契约，无法发布。'),
+          preview.base ? h('p', { className: 'sa-muted' }, `基础版本 ${preview.base.id}@${preview.base.revision} · ${preview.base.hash} · ${preview.baseFiles?.available ? '已验证附件清单' : '附件未核实'}`) : null,
+          preview.risks?.length ? h('div', { role: 'alert', className: 'sa-alert' }, '请核对敏感变更：', ...preview.risks.map(({ path, type, before, after }, i) => h('div', { key: i }, `${path} · ${{ 'text-rewritten': `原文改写（${before} → ${after} 字）`, 'authority-or-contract': '权限、审核或接口变更', 'removed-field': '字段删除', 'attachment-changed': '新增或替换附件' }[type] ?? type}`))) : null,
           h('div', { className: 'sa-card-sub' }, '定义差异'), h('pre', { className: 'sa-code' }, assetStringify(preview.diff)),
+          preview.base ? h('details', null, h('summary', null, `附件差异 · ${preview.fileDiff?.length ?? 0} 项`), h('pre', { className: 'sa-code' }, assetStringify(preview.fileDiff))) : null,
           h('div', { className: 'sa-card-sub' }, '文件 · 字节数与 SHA-256'), h('pre', { className: 'sa-code' }, assetStringify(preview.files)),
           h('div', { className: 'sa-card-sub' }, '检查结果'), h('pre', { className: 'sa-code' }, assetStringify(preview.checks)),
           h('div', { className: 'sa-card-sub' }, '错误与未解析引用'), h('pre', { className: 'sa-code' }, assetStringify({ errors: preview.errors, unresolvedReferences: preview.unresolvedReferences })),

@@ -141,12 +141,11 @@ test('state exposes exact pending recovery identity and no acknowledged delivery
 });
 
 
-test('exact delivery recovery crosses the real dashboard role contract validation', async () => {
+test('generic dashboard action cannot abandon deliveries without an owner preview', async () => {
   const h = serverFixture();
   const args = { decision: 'abandon-delivery', deliveryId: 'query-delivery', reason: 'unknown outcome accepted' };
   const res = await h.invoke('action', { rootId: 'root', name: 'recover_root', args });
-  assert.equal(res.status, 200, JSON.stringify(res.body));
-  assert.deepEqual(res.body.result, { name: 'recover_root', args });
+  assert.notEqual(res.status, 200, JSON.stringify(res.body));
 });
 
 const source = await readFile(new URL('../../src/dashboard/module-client.js', import.meta.url), 'utf8');
@@ -223,9 +222,83 @@ test('request metrics only count actionable human requests; read-only requests r
   assert.match(html, /只读：此请求发给所属负责人/);
 });
 
+test('read-only retry reports an unchanged writer conflict', async () => {
+  const state = { rootId: 'root', recovery: { sessionId: 's', role: 'Agent', tasks: [], sessions: [{ id: 's', displayName: '分镜' }] } };
+  const h = clientFixture([state], async () => ({ ok: true, json: async () => state }));
+  await button(h.render(), '重试恢复').props.onClick();
+  assert.match(renderToStaticMarkup(h.render()), /同一岗位仍被占用/);
+});
+
+test('top-level uncertain work previews the exact call and cancel never submits', async () => {
+  const paused = { ...snapshot, paused: true, calls: [{ ...snapshot.calls[0], status: 'paused' }],
+    issues: [{ kind: 'uncertain', owner: '你', title: '执行结果待核实', callId: 'call-a', decision: 'abandon-call' }] };
+  const h = clientFixture([paused], async () => ({ ok: true, json: async () => ({ token: 'test', label: 'Team A', callIds: ['call-a'], deliveryIds: ['d'], taskIds: [] }) }),
+    { prompt: () => 'checked', confirm: () => false });
+  const view = h.render();
+  assert.equal(button(view, '仅恢复从未发送的工作'), undefined);
+  await button(view, '预览并结束这项工作').props.onClick();
+  assert.equal(h.requests.length, 1);
+  assert.match(h.requests[0][0], /recovery-preview$/);
+  assert.equal(JSON.parse(h.requests[0][1].body).callId, 'call-a');
+});
+
+const retryPanel = { ...snapshot, paused: true, pauseReason: 'Agent Host error: pool exhausted: codex/[private-account]',
+  calls: [{ ...snapshot.calls[0], status: 'paused', objective: '整理文档：仅应出现在档案中的详细说明' }],
+  deliveries: [{ id: 'd', sessionId: 's', state: 'unconfirmed', purpose: 'execute', callId: 'call-a' }],
+  sessions: [{ id: 's', role: 'Agent', position: 'technical_artist', displayName: '技术美术师' }],
+  issues: [{ kind: 'resource', title: '模型请求失败' }, { kind: 'uncertain', owner: '你', title: '执行结果待核实', callId: 'call-a', decision: 'abandon-call', deliveryIds: ['d'] }] };
+
+test('retry uses only the confirmed delivery token and refreshes the workbench', async () => {
+  const h = clientFixture([retryPanel], async url => ({ ok: true, json: async () => url.endsWith('retry-preview')
+    ? { token: 'one-use', label: '整理文档', queuedCount: 2 } : url.endsWith('retry-confirm') ? { summary: '已安排重试' } : snapshot }),
+  { confirm: text => { assert.match(text, /旧执行已结束/); assert.match(text, /重复写入/); assert.match(text, /不会抢先执行.*2 项/); return true; } });
+  const view = h.render(), html = renderToStaticMarkup(view);
+  assert.match(html, /技术美术师 · 整理文档/);
+  assert.match(html, /执行待核实/);
+  assert.doesNotMatch(html, /private-account|等待显式恢复/);
+  await button(view, '检查并重试本步骤').props.onClick();
+  assert.equal(h.requests.length, 3);
+  assert.match(h.requests[0][0], /retry-preview$/);
+  assert.deepEqual(JSON.parse(h.requests[0][1].body), { rootId: 'root', deliveryId: 'd' });
+  assert.match(h.requests[1][0], /retry-confirm$/);
+  assert.deepEqual(JSON.parse(h.requests[1][1].body), { rootId: 'root', deliveryId: 'd', token: 'one-use' });
+  assert.match(h.requests[2][0], /state\?/);
+  assert.match(renderToStaticMarkup(h.render()), /已安排重试/);
+});
+
+test('cancelled, ambiguous or incomplete retry previews never commit', async () => {
+  for (const token of ['', 'one-use']) {
+    let asked = false;
+    const h = clientFixture([retryPanel], async () => ({ ok: true, json: async () => ({ token, label: '整理文档', queuedCount: 1 }) }),
+      { confirm: () => { asked = true; return false; } });
+    await button(h.render(), '检查并重试本步骤').props.onClick();
+    assert.equal(asked, !!token); assert.equal(h.requests.length, 1);
+  }
+  const multiple = { ...retryPanel, issues: [{ ...retryPanel.issues[1], deliveryIds: ['a', 'b'] }] };
+  assert.equal(button(clientFixture([multiple]).render(), '检查并重试本步骤'), undefined);
+});
+
+test('retry requires exactly one direct unconfirmed execution in the team and explains blockers', () => {
+  const [d] = retryPanel.deliveries;
+  for (const deliveries of [[d, { ...d, id: 'other' }], [{ ...d, state: 'sent' }], [{ ...d, purpose: 'query' }], [{ ...d, callId: 'child' }], [d, { ...d, id: 'pending', state: 'queued' }]]) {
+    const view = clientFixture([{ ...retryPanel, deliveries }]).render();
+    assert.equal(button(view, '检查并重试本步骤'), undefined);
+    assert.match(renderToStaticMarkup(view), /暂不能重试/);
+  }
+});
+
+test('recheck reports fresh pending count and explicitly excludes model health', async () => {
+  const updated = { ...retryPanel, deliveries: [...retryPanel.deliveries, { id: 'd2', state: 'sent' }] };
+  const h = clientFixture([retryPanel], async () => ({ ok: true, json: async () => updated }));
+  await button(h.render(), '重新检查工作状态').props.onClick();
+  assert.match(renderToStaticMarkup(h.render()), /\d+:\d+.*已检查工作记录。团队仍暂停，仍有 2 项执行待核实。本次检查不测试模型服务/);
+  assert.equal(h.requests.length, 1);
+  assert.match(h.requests[0][0], /state\?/);
+});
+
 test('recovery facts are visible in the paused alert after a read-only inspection', async () => {
   const pausedSnapshot = { ...snapshot, paused: true, pauseReason: 'Unconfirmed in-flight module work', tasks: [], deliveries: [], requests: [] };
-  const facts = { paused: true, pauseReason: 'Unconfirmed in-flight module work', activeCalls: [{ id: 'call-a', status: 'running' }], unconfirmedDeliveries: [] };
+  const facts = { paused: true, reasons: [retryPanel.pauseReason], activeCalls: [{ id: 'call-a', status: 'running' }], unconfirmedDeliveries: [] };
   const h = clientFixture([pausedSnapshot], async url => url.includes('/action')
     ? { ok: true, json: async () => ({ ok: true, result: facts }) }
     : { ok: true, json: async () => pausedSnapshot });
@@ -235,6 +308,7 @@ test('recovery facts are visible in the paused alert after a read-only inspectio
   const html = renderToStaticMarkup(h.render());
   assert.match(html, /恢复依据 · 只读事实/);
   assert.match(html, /activeCalls/);
+  assert.doesNotMatch(html, /private-account/);
   assert.equal(h.requests.at(-1)[0], '/plugins/slot-agents/action');
 });
 

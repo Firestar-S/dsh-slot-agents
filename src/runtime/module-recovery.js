@@ -1,6 +1,8 @@
 import { clone } from '../store/canonical.js';
 import { businessOutputs } from './model-projection.js';
 import { CALL_TERMINAL, DELIVERY_PENDING } from '../core/taxonomy.js';
+import { callIndexes } from './call-index.js';
+import { workIssues } from './work-issues.js';
 
 const unresolved = new Set(['sent', 'unconfirmed']);
 const actionable = DELIVERY_PENDING;
@@ -8,7 +10,7 @@ const assert = (condition, message) => { if (!condition) throw new Error(message
 const text = (value, label) => assert(typeof value === 'string' && value.trim(), `${label} must be nonempty`);
 
 /** Host facts only. No clock guesses, PID expiry, retries, ledger writes or model. */
-export function inspectRecovery(root) {
+export function inspectRecovery(root, supervision = []) {
   assert(root && typeof root.id === 'string' && root.record, 'Native module root required');
   const record = clone(root.record);
   assert(record.rootId === root.id, 'Recovery root identity mismatch');
@@ -27,22 +29,32 @@ export function inspectRecovery(root) {
     }
   };
   duplicateIds(instances, 'instance'); duplicateIds(calls, 'call'); duplicateIds(deliveries, 'delivery'); duplicateIds(sessions, 'session');
-  const sameIds = (left, right) => left.length === right.length && left.every((id, index) => id === right[index]);
+  const sameIds = (left, right) => Array.isArray(left) && left.length === right.length &&
+    new Set(left).size === left.length && left.every((id, index) => typeof id === 'string' && id.trim() && id === right[index]);
+  const { active, queued } = callIndexes(calls);
   for (const instance of instances) {
     const recorded = instance.activeCallIds;
-    const expected = calls.filter(call => call.instanceId === instance.id && !CALL_TERMINAL.has(call.status)).map(call => call.id).sort();
-    // Fail closed: a missing, duplicated, unsorted or stale list is an orphan fact;
-    // one legitimate active call per group is the expected shape.
-    const consistent = Array.isArray(recorded) && recorded.every(id => typeof id === 'string' && id.trim()) &&
-      new Set(recorded).size === recorded.length && sameIds([...recorded].sort(), recorded) && sameIds(recorded, expected) &&
-      (instance.status === 'busy') === (expected.length > 0);
+    const expected = active.get(instance.id) ?? [], fifo = queued.get(instance.id) ?? [];
+    const consistent = sameIds(recorded, expected) && (instance.status === 'busy') === (expected.length + fifo.length > 0);
     if (!consistent) orphanFacts.push({ type: 'instance-active-call-mismatch', instanceId: instance.id, callIds: Array.isArray(recorded) ? [...recorded] : null });
+    if (!sameIds(instance.queuedCallIds === undefined ? [] : instance.queuedCallIds, fifo)) {
+      orphanFacts.push({ type: 'instance-queued-call-mismatch', instanceId: instance.id });
+    }
+    if (instance.pendingCall) {
+      const pending = instance.pendingCall, source = callMap.get(pending.oldCallId);
+      if (source?.status !== 'queued' || source.ownerId !== root.id || instance.ownerId !== root.id ||
+          source.instanceId === instance.id || !source.promotion?.id || source.promotion.instanceId !== instance.id ||
+          pending.targetCallId !== undefined || pending.waitForAcceptedCallId !== source.promotion.waitForAcceptedCallId ||
+          (pending.promotionId !== undefined && pending.promotionId !== source.promotion.id)) {
+        orphanFacts.push({ type: 'invalid-pending-promotion', instanceId: instance.id });
+      }
+    }
   }
   for (const delivery of deliveries.filter(delivery => actionable.has(delivery.state))) {
     const call = delivery.callId ? callMap.get(delivery.callId) : null;
     const session = sessionMap.get(delivery.sessionId);
     const targetInstance = delivery.assignment?.instanceId ?? delivery.assignment?.targetInstanceId;
-    if (!session || (delivery.callId && (!call || CALL_TERMINAL.has(call.status))) ||
+    if (!session || (delivery.callId && (!call || call.status === 'queued' || CALL_TERMINAL.has(call.status))) ||
         (call && session.instanceId && session.instanceId !== call.instanceId) ||
         (targetInstance && !instanceMap.has(targetInstance)) ||
         (delivery.assignment?.callId ?? null) !== (delivery.callId ?? null)) {
@@ -54,13 +66,25 @@ export function inspectRecovery(root) {
       (delivery.assignment?.instanceId === instance.id || delivery.assignment?.targetInstanceId === instance.id));
     if (!pending) orphanFacts.push({ type: 'creating-instance-without-pending-work', instanceId: instance.id });
   }
-  const activeCalls = calls.filter(call => !CALL_TERMINAL.has(call.status)).map(call => {
+  const queuedCalls = [];
+  for (const call of calls.filter(item => !CALL_TERMINAL.has(item.status))) {
     const instance = instanceMap.get(call.instanceId);
     if (!instance || call.ownerId !== instance.ownerId) orphanFacts.push({ type: 'call-owner-instance-mismatch', callId: call.id, instanceId: call.instanceId });
+    if (call.status !== 'queued') continue;
+    queuedCalls.push({ callId: call.id, instanceId: call.instanceId, ownerId: call.ownerId });
+    if (call.promotion && instanceMap.get(call.promotion.instanceId)?.pendingCall?.oldCallId !== call.id) {
+      orphanFacts.push({ type: 'orphan-promotion', callId: call.id });
+    }
+  }
+  const activeCalls = calls.filter(call => call.status !== 'queued' && !CALL_TERMINAL.has(call.status)).map(call => {
     const pending = deliveries.filter(delivery => delivery.callId === call.id && actionable.has(delivery.state));
     const addressedRequest = requests.some(request => request.status === 'open' && request.assignment?.callId === call.id);
     const liveBusy = root.members ? [...root.members.values()].some(member => member.busy && member.assignment?.callId === call.id) : false;
-    const blocked = pending.length === 0 && !addressedRequest && !liveBusy;
+    const waitingForReader = call.parallelRead?.branches?.some(b => {
+      const child = callMap.get(b.attempts.at(-1));
+      return child?.parentCallId === call.id && !CALL_TERMINAL.has(child.status);
+    });
+    const blocked = pending.length === 0 && !addressedRequest && !liveBusy && !waitingForReader;
     if (blocked) orphanFacts.push({ type: 'active-call-without-pending-work', callId: call.id, instanceId: call.instanceId });
     return { callId: call.id, instanceId: call.instanceId, ownerId: call.ownerId, status: call.status,
       queuedDeliveryIds: pending.filter(delivery => delivery.state === 'queued').map(delivery => delivery.id),
@@ -73,11 +97,12 @@ export function inspectRecovery(root) {
   if (!record.enabled) reasons.push('Root is disabled; recovery does not re-enable it');
   if (unconfirmedDeliveries.length) reasons.push('Sent or unconfirmed deliveries may already have produced external effects; never replay automatically');
   if (orphanFacts.length) reasons.push('Registry contains unresolved ownership, delivery or active-call facts');
-  return { rootId: root.id, paused: record.paused === true, enabled: record.enabled === true, reasons, unconfirmedDeliveries, activeCalls, orphanFacts,
+  const facts = { rootId: root.id, paused: record.paused === true, enabled: record.enabled === true, reasons, unconfirmedDeliveries, activeCalls, queuedCalls, orphanFacts,
     // Recent recoveries stay visible so a later turn can see which child calls
     // survived an abandoned parent instead of rediscovering them by hand.
     recoveries: (record.recoveries ?? []).slice(-5),
     canResumeQueued: record.enabled === true && unconfirmedDeliveries.length === 0 && orphanFacts.length === 0 };
+  return { ...facts, issues: workIssues(root.id, record, facts, supervision) };
 }
 
 /**

@@ -62,7 +62,7 @@ export async function apply(ctx, config = {}) {
     closed = true;
     for (const dispose of gateDisposers) dispose?.();
     if (watchdog) clearInterval(watchdog);
-    await Promise.allSettled([recovery, ...starts.values()]);
+    await Promise.allSettled([recovery, ...starts.values(), ...(runtime.watchdogRuns?.values() ?? [])]);
     try { await runtime.dispose(); }
     finally { if (activeRuntime === runtime) activeRuntime = null; await anchor.close(); }
   });

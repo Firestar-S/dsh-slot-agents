@@ -272,7 +272,11 @@ test('route registration uses native operations, and teardown remains scoped', (
   assert.equal(paths.includes('/plugins/slot-agents/action'), true);
   assert.equal(paths.includes('/plugins/slot-agents/validation-arm'), false);
   assert.ok(paths.includes('/plugins/slot-agents/tool-catalog'));
-  assert.equal(paths.length, 38);
+  assert.ok(paths.includes('/plugins/slot-agents/reconnect-worker'));
+  assert.ok(paths.includes('/plugins/slot-agents/retry-preview'));
+  assert.ok(paths.includes('/plugins/slot-agents/retry-confirm'));
+  assert.equal(paths.length, 43);
+  for (const action of ['preview', 'confirm']) assert.ok(paths.includes(`/plugins/slot-agents/recovery-${action}`));
   for (const action of ['stats', 'verify', 'migrate', 'clean']) assert.ok(paths.includes(`/plugins/slot-agents/storage-${action}`));
   for (const operation of ['member-name', 'drafts', 'draft', 'publish', 'discard', 'task-preview', 'task-archive', 'task-confirm', 'asset-quarantine', 'task-pause', 'task-resume', 'task-cancel-preview', 'task-cancel', 'dossier', 'dossier-export', 'recovery-call', 'module-interface', 'pause', 'continue']) assert.equal(paths.includes(`/plugins/slot-agents/${operation}`), true);
   assert.equal(disposers.every(value => typeof value === 'function'), true);

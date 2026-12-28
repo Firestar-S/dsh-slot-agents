@@ -4,6 +4,7 @@ import { MODULE_TOOL_CONTRACTS } from '../module/role-contracts.js';
 import { normalizeExactRef, validatePortValue } from '../module/ports.js';
 import { ModuleDiscovery } from '../module/discovery.js';
 import { dashboardReadModel } from './read-model.js';
+import { retryStep } from '../runtime/step-retry.js';
 import { readTaskDossier, formatTaskDossierMarkdown } from './dossier-service.js';
 import { requestRecoveryCall } from './recovery-service.js';
 import { pauseTask, resumeTask, previewCancel, cancelTask } from '../runtime/task-control.js';
@@ -22,6 +23,9 @@ const DASHBOARD_ACTIONS = new Set(['cancel_call', 'dispose_instance', 'pause_cal
 const ROUTES = Object.freeze({
   roots: { fields: [] },
   state: { fields: ['rootId'] },
+  'reconnect-worker': { post: true, fields: ['rootId', 'sessionId'] },
+  'retry-preview': { post: true, fields: ['rootId', 'deliveryId'] },
+  'retry-confirm': { post: true, fields: ['rootId', 'deliveryId', 'token'] },
   'storage-stats': { storage: 'stats', fields: ['rootId'] },
   'storage-verify': { storage: 'verify', post: true, fields: ['rootId'] },
   'storage-migrate': { storage: 'migrate', post: true, confirm: true, fields: ['rootId', 'confirm', 'expectedHash'] },
@@ -29,11 +33,13 @@ const ROUTES = Object.freeze({
   setup: { fields: ['rootId'] },
   load: { post: true, fields: ['rootId', 'source'] },
   action: { post: true, fields: ['rootId', 'name', 'args'] },
+  'recovery-preview': { post: true, fields: ['rootId', 'decision', 'callId', 'deliveryId', 'reason'] },
+  'recovery-confirm': { post: true, fields: ['rootId', 'decision', 'callId', 'deliveryId', 'reason', 'token'] },
   pause: { post: true, fields: ['rootId'] },
   continue: { post: true, fields: ['rootId'] },
   drafts: { fields: ['rootId'] },
   draft: { fields: ['rootId', 'draftId'] },
-  publish: { post: true, fields: ['rootId', 'draftId', 'expectedHash'] },
+  publish: { post: true, fields: ['rootId', 'draftId', 'expectedHash', 'reviewedRisks'] },
   'asset-quarantine': { post: true, fields: ['rootId', 'kind', 'id', 'revision', 'hash', 'reason'] },
   discard: { post: true, fields: ['rootId', 'draftId', 'reason'] },
   'member-name': { post: true, fields: ['rootId', 'memberId', 'displayName'] },
@@ -155,6 +161,20 @@ export function moduleDashboardHandler(ctx, runtime, operation, options = {}) {
       }
       if (!runtime.roots.has(args.rootId)) return send(res, 404, { error: 'Native module root is not loaded; legacy sessions require a new session' });
       const root = liveRoot(ctx, runtime, args.rootId);
+      if (operation === 'retry-preview' || operation === 'retry-confirm') {
+        const result = await runtime.serial(root.id, async () => {
+          assert(liveRoot(ctx, runtime, args.rootId) === root && typeof args.deliveryId === 'string' &&
+            runtime.authorized(root, root.coordinator, 'recover_root', { agent: root.agent }), '无法核对团队或恢复权限。');
+          return retryStep(runtime, root, args, operation === 'retry-confirm');
+        });
+        return send(res, 200, result);
+      }
+      if (operation === 'reconnect-worker') {
+        return send(res, 200, await runtime.serial(root.id, async () => {
+          assert(liveRoot(ctx, runtime, args.rootId) === root && typeof args.sessionId === 'string', '岗位状态已变化');
+          return runtime.reconnectWorker(root, args.sessionId);
+        }));
+      }
       if (route.storage) {
         const result = await runtime.serial(root.id, async () => {
           const check = () => {
@@ -180,6 +200,20 @@ export function moduleDashboardHandler(ctx, runtime, operation, options = {}) {
           }
           return inspect(route.storage);
         });
+        return send(res, 200, result);
+      }
+      if (operation === 'recovery-preview' || operation === 'recovery-confirm') {
+        const preview = operation === 'recovery-preview';
+        const result = await runtime.serial(root.id, async () => {
+          assert(liveRoot(ctx, runtime, args.rootId) === root, 'Stale recovery root');
+          const exec = { agent: root.agent, name: 'recover_root' };
+          assert(runtime.authorized(root, root.coordinator, exec.name, exec) === true, 'Unauthorized recovery');
+          if (preview) return runtime.recoveryAdmin.preview(root, args);
+          const result = await runtime.recoveryAdmin.confirm(root, args, args.token);
+          await runtime.save(root);
+          return result;
+        });
+        if (!preview) await runtime.kick(root);
         return send(res, 200, result);
       }
       if (operation === 'pause' || operation === 'continue') {

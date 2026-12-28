@@ -35,6 +35,8 @@ export function awaitingSupervisor(record, memberId, call) {
   if ((record.requests ?? []).some(request => request.status === 'open' && request.to === memberId)) return 'request';
   if ((record.queries ?? []).some(query => query.status === 'searching' && query.callId === call.id)) return 'clerk-query';
   const deliveries = record.deliveries ?? [];
+  if (call.parallelRead && deliveries.some(d => d.state === 'queued' && d.sessionId === memberId &&
+      d.callId === call.id && d.payload?.inputs?.childCallId)) return 'child-calls';
   const creating = (record.moduleInstances ?? []).filter(instance => instance.status === 'creating' && instance.ownerId === memberId);
   if (creating.some(instance => deliveries.some(delivery => DELIVERY_PENDING.has(delivery.state) &&
     (delivery.assignment?.instanceId === instance.id || delivery.assignment?.targetInstanceId === instance.id)))) return 'instance-creating';
@@ -47,6 +49,8 @@ export function awaitingSupervisor(record, memberId, call) {
 // complete. The retry can still submit a new plan.
 function readyForReport(record, call, awaiting) {
   if (!call || awaiting) return false;
+  if (call.parallelRead) return !call.parallelRead.stopped && call.parallelRead.branches.length === 2 &&
+    call.parallelRead.branches.every(b => record.moduleCalls.some(c => c.id === b.attempts.at(-1) && c.parentCallId === call.id && c.acceptance === 'accepted'));
   const children = (record.moduleCalls ?? []).filter(item => item.parentCallId === call.id);
   return children.every(child => CALL_TERMINAL.has(child.status) && (child.status !== 'succeeded' || child.acceptance === 'accepted')) &&
     (children.length > 0 || workAssignments(call).length > 0) && unsettledWorkAssignments(call).length === 0 &&

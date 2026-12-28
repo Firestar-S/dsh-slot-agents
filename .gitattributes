@@ -1,0 +1,4 @@
+# Published package manifests pin exact file bytes, including line endings.
+library/**/definition.json text eol=lf
+library/**/manifest.json text eol=lf
+library/skill/**/bin/*.mjs text eol=lf

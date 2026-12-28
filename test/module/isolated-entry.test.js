@@ -35,6 +35,7 @@ test('actual call pipeline: limited exploration, original results, clean next ro
   assert.equal(options.explicitContext, true);
   assert.deepEqual(options.nativeTools, []);
   assert.deepEqual(options.tools.map(t => t.name).sort(), ['inspect_assignment', 'material', 'submit_result']);
+  assert.deepEqual(options.tools.find(t => t.name === 'material').parameters.properties.operation.enum, ['list','read','search']);
   const invoke = (name, args) => options.tools.find(tool => tool.name === name).execute(args, { name, agent: seat.row.agent, arguments: args });
   const actual = JSON.stringify([options.prompt, seat.row.messages, await invoke('inspect_assignment', {})]);
   assert.match(actual, /neutral/);

@@ -11,8 +11,8 @@ const messageOf = event => event.data?.message ?? event.data;
 /** User-task membership (task-record routing/audit), not the signed ledger task.
  * A user task owns call/instance links; completion/archival is HUMAN owned. */
 export class TaskContext {
-  constructor(record, { now = Date.now } = {}) {
-    this.record = record; this.now = now;
+  constructor(record, { now = Date.now, events = () => [] } = {}) {
+    this.record = record; this.now = now; this.events = events;
     this.state = record.taskContext ??= { version: 1, tasks: [], turns: [], messages: {}, pending: [] };
     if (this.state.version !== 1) throw new Error('Unsupported task context index');
     // A provisional task whose turn already ended was answered directly (a
@@ -28,7 +28,12 @@ export class TaskContext {
     }
   }
   task(id) { const task = this.state.tasks.find(task => task.id === id); if (!task) throw new Error('Unknown user task'); return task; }
-  current() { return this.state.turns.at(-1)?.taskIds ?? []; }
+  // Archive ownership covers the whole turn. Dispatch has exactly one focus
+  // when the Coordinator selected a target; never rewrite earlier owners.
+  current() {
+    const turn = this.state.turns.at(-1);
+    return turn?.taskIds.includes(turn.focus) ? [turn.focus] : turn?.taskIds ?? [];
+  }
   active() { return this.state.tasks.filter(task => task.state === 'active').map(({ id, createdAt, callIds, instanceIds, control }) => ({ id, createdAt, callIds: [...callIds], instanceIds: [...instanceIds], paused: Boolean(control?.pausedAt), cancelled: Boolean(control?.cancelledAt) })); }
   select(id) {
     const task = this.task(id);
@@ -37,15 +42,16 @@ export class TaskContext {
     const turn = this.state.turns.at(-1);
     if (!turn || turn.ended) throw new Error('Select task within the current user turn');
     const currentIds = unique(turn.taskIds);
-    if (currentIds.length > 1) {
-      const error = new Error('This turn already continues more than one task; keep those task ids for dispatch');
-      error.fatal = true; throw error;
+    const provisional = currentIds.map(key => this.task(key)).filter(item => item.provisional);
+    if (provisional.length > 1) throw new Error('Multiple new requests in this turn; clarify task ownership before dispatch');
+    const previous = provisional[0];
+    if (previous?.id === id) throw new Error('Select an existing task, not the provisional request');
+    if (turn.dispatched && !currentIds.includes(id)) throw new Error('Select every target before dispatching this turn');
+    if (!previous && currentIds.length && !currentIds.includes(id) && !turn.focus) {
+      throw new Error('Cannot rebind an already routed turn; select the existing task before dispatching');
     }
-    if (currentIds.includes(id)) { task.provisional = false; return { taskId: id }; }
-    const previous = currentIds[0] && this.task(currentIds[0]);
-    if (previous && (previous.dispatched || previous.callIds.length || previous.instanceIds.length || (previous.queries?.length ?? 0))) {
-      const error = new Error('Select the existing task before dispatching this turn; use that task id for the continuation');
-      error.fatal = true; throw error;
+    if (previous && (previous.dispatched || previous.callIds.length || previous.instanceIds.length || previous.queries?.length)) {
+      throw new Error('Select the existing task before dispatching this turn');
     }
     // This turn continues an existing task and nothing was dispatched yet: the
     // provisional request card must not survive as a second live task, or its
@@ -59,9 +65,61 @@ export class TaskContext {
     }
     turn.taskIds = unique([...turn.taskIds.map(replace), id]);
     // Recovered data may still prefer ordering; every record keeps the task id.
-    task.provisional = false; return { taskId: id, rebinding: previous?.id ?? null, currentTurn: turn.id };
+    turn.focus = id;
+    return { taskId: id, rebinding: previous?.id ?? null, currentTurn: turn.id };
   }
-  dispatched(taskIds = this.current()) { for (const id of taskIds) { const task = this.task(id); task.dispatched = true; task.provisional = false; } }
+  markDispatch() {
+    const turn = this.state.turns.at(-1);
+    if (turn && !turn.ended) turn.dispatched = true;
+  }
+  dispatched(taskIds = this.current()) {
+    this.markDispatch();
+    for (const id of taskIds) { const task = this.task(id); task.dispatched = true; task.provisional = false; }
+  }
+  // A reused instance isn't proof of continuation. Only an explicit continuation
+  // on a verified Coordinator-owned instance may resolve a provisional request.
+  continueInstance(instanceId) {
+    const turn = this.state.turns.at(-1);
+    if (!turn || turn.ended) throw new Error('Continuation needs an open turn');
+    const owners = this.continuationOwners(instanceId);
+    const named = owners.filter(id => turn.taskIds.includes(id));
+    const fresh = turn.taskIds.length === 1 && this.task(turn.taskIds[0]).provisional;
+    const target = named.includes(turn.focus) ? turn.focus : named.length === 1 ? named[0]
+      : fresh && owners.length === 1 ? owners[0] : null;
+    if (!target) throw new Error('Ambiguous or conflicting continuation; list_active_tasks then select_task before dispatch');
+    this.select(target);
+  }
+  // Reuse can link a later task to a call but not to the instance's creation.
+  // Such a task also makes implicit ownership ambiguous.
+  continuationOwners(instanceId) {
+    const calls = new Set((this.record.moduleCalls ?? []).filter(call => call.instanceId === instanceId).map(call => call.id));
+    return this.state.tasks.filter(task => task.state === 'active' &&
+      (task.instanceIds.includes(instanceId) || task.callIds.some(id => calls.has(id)))).map(task => task.id);
+  }
+  // Use the Host as the source of truth. Never persist prompt text in routing
+  // cards, trust relays as user input, or leak mixed-turn text across archives.
+  feedbackForCall(callId) {
+    const owners = this.forCall(callId);
+    if (owners.length !== 1) return [];
+    const [taskId] = owners, task = this.task(taskId);
+    if (task.state !== 'active' || task.control?.cancelledAt) return [];
+    let events;
+    try { events = this.events(); } catch { return []; }
+    if (!Array.isArray(events)) return [];
+    const owned = new Set(this.state.turns.filter(turn => turn.taskIds.length === 1 && turn.taskIds[0] === taskId).flatMap(turn => turn.seqs));
+    const feedback = [];
+    for (let i = events.length - 1; i >= 0 && feedback.length < 3; i--) {
+      const event = events[i];
+      if (event.type !== 'user/message' || !owned.has(event.seq) || sourceOf(event)?.kind !== 'user' || event.surfaceOp) continue;
+      const message = messageOf(event);
+      if (message.role !== 'user' || typeof message.id !== 'string' || !message.id || !Array.isArray(message.content)) continue;
+      const text = message.content.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('\n').trim();
+      if (!text) continue;
+      const excerpt = Array.from(text.slice(0, 720)).slice(0, 360).join('');
+      feedback.unshift({ messageId: message.id, taskId, excerpt, truncated: excerpt.length < text.length });
+    }
+    return feedback;
+  }
   link(kind, id, taskIds = this.current()) {
     this.stageLinks([[kind, id, taskIds]])();
   }
@@ -95,38 +153,14 @@ export class TaskContext {
     const turn = this.state.turns.at(-1);
     if (event.type === 'user/message') {
       const message = messageOf(event), source = sourceOf(event);
-      let ids = this.state.messages[message?.id] ?? [];
+      let ids = (this.state.messages[message?.id] ?? []).filter(id => this.state.tasks.some(task => task.id === id && task.state === 'active'));
       if (source?.kind === 'user') {
-        const text = (message.content ?? []).filter(block => block.type === 'text').map(block => block.text).join('\n');
         // The routing index stores an id and lifecycle state, never the user's business
         // text: copying the request here would survive archival on the model surface.
         const task = { id: `task-group-${randomUUID()}`, state: 'active', provisional: true, createdAt: event.time ?? this.now(), callIds: [], instanceIds: [] };
         this.state.tasks.push(task); ids = [task.id];
-        // Put the provisional card on the current turn before routing: select()
-        // rebinds the turn's previous task, and it must see that card to drop it.
-        if (turn && !turn.ended) turn.taskIds = unique([...turn.taskIds, ...ids]);
-        // A user message that names exactly one instance belonging to exactly one
-        // active task is a continuation of that task. Select it before the model
-        // turn so the call cannot leak into a fresh provisional task. This is the
-        // deterministic fallback for the Coordinator's list/select guidance; if
-        // the message names several instances or the turn already continues more
-        // than one task, leave routing to the Coordinator.
-        if (turn && !turn.ended && text && Array.isArray(this.record.moduleInstances)) {
-          const named = new Set();
-          for (const instance of this.record.moduleInstances) {
-            if (!instance?.alias) continue;
-            const escaped = String(instance.alias).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            if (!new RegExp(`(^|[^A-Za-z0-9_-])${escaped}($|[^A-Za-z0-9_-])`).test(text)) continue;
-            for (const candidate of this.state.tasks) {
-              if (candidate.state !== 'active' || candidate.id === task.id) continue;
-              if ((candidate.instanceIds ?? []).includes(instance.id)) named.add(candidate.id);
-            }
-          }
-          if (named.size === 1) {
-            try { this.select([...named][0]); ids = this.current(); }
-            catch { /* another task or an already-dispatched turn owns routing */ }
-          }
-        }
+        // Aliases are reusable, and a mention is not a continuation request.
+        if (turn && !turn.ended) delete turn.focus;
       }
       if (ids.length) {
         if (turn && !turn.ended) turn.taskIds = unique([...turn.taskIds, ...ids]);

@@ -52,6 +52,35 @@ async function harness(t) {
   const files = { 'bin/check.mjs': `import {writeFileSync} from 'node:fs'; writeFileSync(${JSON.stringify(marker)},'executed'); process.stdout.write('{}');\n` };
   return { workspace, marker, files, agent, runtime, root, library, invoke, route };
 }
+test('incremental draft tool and human endpoint preserve unrelated positions and bind semantic review to exact draft', async t => {
+  const h = await harness(t);
+  const original = createSupervisedModuleSpec({ id: 'patchable', context: 'Shared preamble and prior notes' });
+  const { id, hash, revision } = await h.library.put('modules', original);
+  const args = { kind: 'modules', base: { id, hash, revision }, patch: { positions: {
+    supervisor: { context: 'Prior notes' }, worker: { tools: { allow: ['read'] } },
+  }, limits: { reviewPolicy: 'aggressive' } } };
+  await assert.rejects(h.invoke('draft_asset', { ...args, definition: original }), /either definition or patch/);
+  const draft = await h.invoke('draft_asset', args);
+  const preview = await h.invoke('preview_asset', { draftId: draft.id });
+  assert.equal(preview.valid, true, JSON.stringify(preview.errors));
+  assert.deepEqual(preview.definition.positions.reviewer, original.positions.reviewer);
+  assert.ok(preview.risks.some(item => item.type === 'text-rewritten' && item.path === '/positions/supervisor/context'));
+  for (const path of ['/positions/worker/tools/allow', '/limits/reviewPolicy']) {
+    assert.ok(preview.risks.some(item => item.type === 'authority-or-contract' && item.path === path));
+  }
+  const publish = reviewedRisks => h.route('publish', { method: 'POST', body: {
+    rootId: 'root', draftId: draft.id, expectedHash: draft.contentHash, reviewedRisks,
+  } });
+  assert.equal((await publish()).status, 400);
+  assert.equal((await publish('0'.repeat(64))).status, 400);
+  assert.equal((await h.library.latest('modules', id)).revision, revision);
+  const success = await publish(preview.reviewHash);
+  assert.equal(success.status, 200, success.body.error);
+  assert.equal(success.body.result.revision, revision + 1);
+  assert.equal(h.root.record.assetPublications[0].reviewedRisks, preview.reviewHash);
+  assert.equal((await publish(preview.reviewHash)).status, 400);
+});
+
 async function assertUnpublished(h) {
   const listing = await h.library.list('skills');
   assert.equal(listing.entries.length, 0); assert.deepEqual(listing.errors, []);

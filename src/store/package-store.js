@@ -206,7 +206,7 @@ export class PackageStore {
     return { versions: versions.sort((a, b) => a.revision - b.revision), errors };
   }
 
-  async #read(kind, id, revision) {
+  async #read(kind, id, revision, attachments = null) {
     const packageRoot = join(this.#idDirectory(kind, id), String(revision));
     const legacyPath = `${packageRoot}.json`;
     const legacy = await state(legacyPath);
@@ -235,6 +235,7 @@ export class PackageStore {
     for (const path of names) {
       const bytes = await readBytes(join(packageRoot, path));
       if (!sameDigest(rawHash(bytes), manifest.files[path])) fail(`Package file SHA-256 mismatch '${path}' in '${packageRoot}'`);
+      if (attachments && path !== manifest.definition) attachments.set(path, bytes);
       if (path === manifest.definition) {
         try { body = JSON.parse(bytes.toString('utf8')); }
         catch (error) { throw new PackageIntegrityError(`Invalid definition JSON '${packageRoot}'`, { cause: error }); }
@@ -247,11 +248,13 @@ export class PackageStore {
     return { entry: { id, revision, hash: digest, body, packageRoot, createdAt: manifest.createdAt }, files: manifest.files };
   }
 
-  async get(kind, id, revision) {
+  async get(kind, id, revision, { withAttachments = false } = {}) {
     kindDirectory(kind);
     safeSegment(id, 'package id');
     revisionNumber(revision);
-    return (await this.#read(kind, id, revision)).entry;
+    const attachments = withAttachments ? new Map() : null;
+    const { entry } = await this.#read(kind, id, revision, attachments);
+    return attachments ? { ...entry, attachments } : entry;
   }
 
   async latest(kind, id) {
@@ -265,7 +268,7 @@ export class PackageStore {
     return this.get(kind, id, newest.revision);
   }
 
-  async put(kind, input, { files } = {}) {
+  async put(kind, input, { files, expectedHead } = {}) {
     kindDirectory(kind);
     const body = clone(input);
     if (!object(body)) throw new TypeError('package definition must be a data-only JSON object');
@@ -283,14 +286,17 @@ export class PackageStore {
       try {
         const { versions, errors } = await this.#versions(kind, body.id);
         if (errors.length) throw new PackageIntegrityError(errors[0].message);
-        let duplicate;
+        let duplicate, head = null;
         for (const version of versions) {
           if (version.legacy) throw new LegacyPackageUnsupportedError(version.path);
           const existing = await this.#read(kind, body.id, version.revision);
           // Do not compare package digests: revision and publication time are
           // metadata, not content. Identical definition + raw files reuse a ref.
+          head = existing.entry.hash;
           if (canonical(existing.files) === canonical(hashes)) duplicate ??= existing.entry;
         }
+        // Check the workspace head under the same writer lock as publication.
+        if (expectedHead !== undefined && expectedHead !== head) throw new Error('Asset head changed; derive a new draft against the current version');
         if (duplicate) return duplicate;
         const revision = revisionNumber((versions.at(-1)?.revision ?? 0) + 1);
         const createdAt = Date.now();

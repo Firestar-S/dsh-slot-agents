@@ -9,6 +9,30 @@ const FORBIDDEN = new Set(['subagent', 'subagent_fork', 'send_message', 'interru
 // Even file discovery/reading belongs to subordinate roles, not the root session.
 const ROOT_NATIVE_ALLOW = new Set(['ask_user_question']);
 
+// restrict() masks ancestors only. The DSH Agent scope can still receive
+// inclusions during agent/created and later. Filter at the root used by both
+// ToolStep.capture and dispatch, without replacing the execution-host layer.
+function explicitRoot(row, owned) {
+  let source;
+  const admits = name => owned.has(name) && (!row.submissionOnly || name !== 'material');
+  return {
+    register() { throw new Error('Explicit root accepts only scoped registrations'); },
+    include(registrations) {
+      if (source) throw new Error('Explicit root already bound');
+      source = registrations;
+      return () => { source = undefined; };
+    },
+    get(name, scope) {
+      if (!admits(name)) return undefined;
+      const tool = source?.get(name, scope);
+      return tool === owned.get(name) ? tool : undefined;
+    },
+    getAll(scope) {
+      return (source?.getAll(scope) ?? []).filter(tool => admits(tool.name) && owned.get(tool.name) === tool);
+    },
+  };
+}
+
 /** A dependency-free equivalent of dsh-llm's createUserMessage(text). */
 export function createUserMessage(text) {
   if (typeof text !== 'string') throw new TypeError('followup text must be a string');
@@ -223,12 +247,15 @@ export class HostAdapter {
     // tool is presentation, never authority.
     const visibleNative = row.nativeAllowed === undefined ? row.nativeNames : new Set(row.nativeAllowed);
     const expected = row.submissionOnly
-      ? new Set(row.tools.map(tool => tool.name))
+      ? new Set(row.tools.map(tool => tool.name).filter(name => !row.options.explicitContext || name !== 'material'))
       : new Set([...visibleNative, ...row.tools.map(tool => tool.name)]);
     const extra = names.filter((name) => !expected.has(name));
     const missing = [...expected].filter((name) => !actual.has(name));
     // Even a denied tool's schema can carry business data. Do not echo it.
     if (row.options.explicitContext && extra.length) throw new Error('Explicit context cannot admit foreign tool schemas');
+    if (row.options.explicitContext && entries.some(entry => (entry.origin ?? entry) !== row.ownedDefinitions.get(entry.name))) {
+      throw new Error('Explicit context tool identity mismatch');
+    }
     // Our own tools must be present and unique in every case. A foreign tool
     // installed asynchronously on this exact agent scope (for example a Host
     // feature that auto-attaches after creation) cannot be removed by restrict,
@@ -314,13 +341,18 @@ export class HostAdapter {
       // Required context (including Host constraints) must remain in force.
       if (typeof actx.systemPrompt.suppressRuntimeContext !== 'function') throw new Error('Host cannot suppress optional runtime context');
       row.effects.push(actx.systemPrompt.suppressRuntimeContext());
+      if (existing || row.role !== ROLE.Agent || row.nativeNames.size || typeof actx.tools.setRoot !== 'function') {
+        throw new Error('Explicit context requires an independent Agent tool root');
+      }
+      row.ownedDefinitions = new Map();
+      row.effects.push(actx.tools.setRoot(explicitRoot(row, row.ownedDefinitions)));
     }
     row.effects.push(actx.systemPrompt.section({
       name: 'slot-agents-role', order: 100, complete: true, interpolate: false,
       text: row.options.prompt,
     }));
     for (const definition of row.tools) {
-      row.effects.push(actx.tools.register({
+      const scoped = {
         ...definition,
         execute: async (args, exec) => {
           if (exec?.name !== definition.name) throw new Error('Role tool execution name mismatch');
@@ -328,7 +360,9 @@ export class HostAdapter {
           if (reason) throw new Error(reason);
           return definition.execute(args, exec);
         },
-      }));
+      };
+      row.ownedDefinitions?.set(scoped.name, scoped);
+      row.effects.push(actx.tools.register(scoped));
     }
     const commit = await row.options.setup?.(actx, agent);
     this._assertSchemas(row);

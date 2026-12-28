@@ -1,5 +1,6 @@
 import { ROLE } from '../core/roles.js';
-import { clone } from '../store/canonical.js';
+import { clone, canonical } from '../store/canonical.js';
+import { verifiedReaders } from './parallel-read.js';
 import { moduleLimits } from '../module/spec.js';
 import { CALL_TERMINAL, DELIVERY_PENDING } from '../core/taxonomy.js';
 import { normalizeInteractionPayload } from '../module/interaction.js';
@@ -7,6 +8,7 @@ import { normalizeOutputs } from '../module/ports.js';
 import { workAssignments, assignmentForTask, unsettledWorkAssignments } from './assignments.js';
 import { ModuleInstances } from './module-instances.js';
 import { businessOutputs, sourceInventory } from './model-projection.js';
+import { reportNotes } from './delivery-view.js';
 
 const token = task => ({ revision: task.revision, hash: task.hash });
 // Reports and executor results have a second, semantic ceiling: a small typed
@@ -220,17 +222,24 @@ export class ResultService {
     if (work.at(-1)?.status === 'rejected') throw new Error('Cannot report before a fresh work result; the latest work result was rejected');
     if (work.some(assignment => assignment.status === 'superseded') && !work.some(assignment => assignment.status === 'accepted')) throw new Error('Cannot report after a superseded plan; submit and accept a fresh work assignment');
     if (work.some(assignment => assignment.status === 'awaiting-decision')) throw new Error('Cannot report while work is blocked on an unresolved divergence; revise or escalate it first');
-    const children = root.record.moduleCalls.filter(child => child.parentCallId === call.id);
-    if (children.some(child => !CALL_TERMINAL.has(child.status) || (child.status === 'succeeded' && child.acceptance !== 'accepted'))) throw new Error('Cannot report with active or unaccepted child calls');
+    const instance = root.registry.instance(call.instanceId), limits = moduleLimits(instance.module);
+    let selected = args.childCallIds;
+    if (instance.module.parallelRead) {
+      selected = verifiedReaders(root, call, member.id);
+      if (args.reportPath || (args.childCallIds && canonical([...args.childCallIds].sort()) !== canonical([...selected].sort())))
+        throw new Error('parallelRead requires inline comparison and both selected childCallIds');
+    } else {
+      const children = root.record.moduleCalls.filter(child => child.parentCallId === call.id);
+      if (children.some(child => !CALL_TERMINAL.has(child.status) || (child.status === 'succeeded' && child.acceptance !== 'accepted'))) throw new Error('Cannot report with active or unaccepted child calls');
+    }
     if (root.record.requests.some(request => request.assignment?.callId === call.id && request.status === 'open')) throw new Error('Cannot report with an unresolved request');
     const unsettledDelivery = root.record.deliveries.find(delivery => delivery.callId === call.id && DELIVERY_PENDING.has(delivery.state) && delivery.id !== member.deliveryId);
     if (unsettledDelivery) throw new Error(`Cannot report with unsettled call deliveries: ${unsettledDelivery.id} is ${unsettledDelivery.state}${unsettledDelivery.state === 'queued' ? '; finish this turn and process it before reporting' : '; settle or abandon it first'}.`);
-    const instance = root.registry.instance(call.instanceId), limits = moduleLimits(instance.module);
     // Child results are part of the deliverable, not optional prose: attach every
     // settled direct child (or the explicitly named subset) to the report itself.
     // The Coordinator can therefore always deliver them through inspect_call,
     // even when the Supervisor's own outputs only index or summarize them.
-    const attachments = this.ports.childCallAttachments(root, call, args.childCallIds);
+    const attachments = this.ports.childCallAttachments(root, call, selected);
     const workResults = this.ports.workTaskAttachments(root, call, args.workTaskIds);
     let outputsInput = args.outputs ?? {};
     let reportPath = args.reportPath;
@@ -258,7 +267,8 @@ export class ResultService {
     const outputs = normalizeOutputs(call.outputContract, outputsInput);
     const artifacts = clone(args.artifacts ?? []);
     if (reportPath && !artifacts.some(item => (typeof item === 'string' ? item : item?.path ?? item?.file ?? item?.uri) === reportPath)) artifacts.push(reportPath);
-    const reportArgs = { ...args, outputs, ...(artifacts.length ? { artifacts } : {}),
+    const notes = reportNotes(args);
+    const reportArgs = { ...args, summary: args.summary || args.report?.summary || '', outputs, ...(artifacts.length ? { artifacts } : {}),
       ...(attachments.length ? { attachments } : {}),
       ...(workResults.length ? { workResults } : {}),
       ...(reportPath ? { reportPath } : {}) };
@@ -266,7 +276,7 @@ export class ResultService {
     const reportTask = await this.ports.task(root, member.id, ROLE.Reviewer, 'Verify final report', {
       operation: 'report', callId: call.id, instanceId: instance.id, objective: call.objective,
       outputs: clone(reportArgs.outputs ?? {}), evidence: clone(reportArgs.evidence ?? []), artifacts: clone(reportArgs.artifacts ?? []),
-      summary: reportArgs.summary ?? '', deviations: clone(reportArgs.deviations ?? []),
+      summary: reportArgs.summary ?? '', ...notes, deviations: clone(reportArgs.deviations ?? []),
       referencePolicy: 'outputs may be a short summary. Settled work results (workResults), direct child-call results (childCallResults), and a reportPath artifact are valid delivery sources; do not require the same content to be duplicated in outputs.',
       ...(attachments.length ? { childCallResults: clone(attachments) } : {}),
       ...sourceInventory(attachments),
@@ -274,7 +284,7 @@ export class ResultService {
       ...(reportPath ? { reportPath } : {}),
     }, { constraints: call.constraints, acceptance: call.acceptanceCriteria });
     call.pendingReport = { taskId: reportTask.id, at: Date.now(), args: { outputs: clone(reportArgs.outputs ?? {}),
-      evidence: clone(reportArgs.evidence ?? []), artifacts: clone(reportArgs.artifacts ?? []), summary: reportArgs.summary ?? '',
+      evidence: clone(reportArgs.evidence ?? []), artifacts: clone(reportArgs.artifacts ?? []), summary: reportArgs.summary ?? '', ...notes,
       deviations: clone(reportArgs.deviations ?? []), ...(attachments.length ? { attachments: clone(attachments) } : {}),
       ...(workResults.length ? { workResults: clone(workResults) } : {}), ...(reportPath ? { reportPath } : {}) } };
     await this.ports.reviewGate(root, member, reportTask, { callId: call.id, instanceId: instance.id, operation: 'report' }, {});
@@ -294,6 +304,10 @@ export class ResultService {
   }
   /** Durable settlement of an already verified report. */
   async commitReport(root, member, call, args) {
+    if (root.registry.instance(call.instanceId).module.parallelRead) {
+      const current = verifiedReaders(root, call, member.id);
+      if (canonical(args.attachments) !== canonical(this.ports.childCallAttachments(root, call, current))) throw new Error('parallelRead evidence changed during review');
+    }
     // Stage full registry validation on detached data first. Commit the durable
     // signed ledger result before exposing success in the mutable call registry.
     const staged = new ModuleInstances(clone(root.record)).complete(call.id, args);
@@ -322,8 +336,8 @@ export class ResultService {
   /** An entry result and a verified report both resume the immediate caller. */
   notifyCaller(root, member, call) {
     const owner = call.ownerId === root.id ? root.coordinator : this.ports.member(call.ownerId);
-    const result = root.registry.callRecord(call.id).result;
     if (owner?.role === ROLE.Supervisor && call.parentCallId) {
+      const result = root.registry.callRecord(call.id).result;
       const parent = root.registry.callRecord(call.parentCallId);
       const input = root.ledger.getTask(parent.taskId);
       this.ports.enqueue(root, owner, {
@@ -331,10 +345,11 @@ export class ResultService {
       }, { objective: parent.objective, inputs: { childCallId: call.id, result } });
     } else {
       root.record.notifications ??= [];
-      root.record.notifications.push({ callId: call.id, result: clone(result) });
-      this.ports.send(root, root.coordinator.row, member.id, {
-        purpose: 'module-result', callId: call.id, instanceId: call.instanceId, result,
-      });
+      // The call owns the result body. Commit just its reference alongside it;
+      // only the post-commit outbox may notify the Coordinator.
+      if (!root.record.notifications.some(item => item.callId === call.id)) {
+        root.record.notifications.push({ callId: call.id, senderId: member.id, state: 'pending' });
+      }
     }
     return { callId: call.id, status: 'succeeded', acceptance: 'pending' };
   }

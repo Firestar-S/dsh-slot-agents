@@ -122,6 +122,15 @@ export async function resolveRequest(ports, member, args) {
     if (CALL_TERMINAL.has(call.status) || call.status === 'cancel-requested') throw new Error('Request call is no longer active');
   }
   let responseAssignment = request.assignment;
+  if (request.type === 'parallel-read-stopped' && member.role === ROLE.Coordinator &&
+      request.assignment.callId && callRecord(request.assignment.callId).parallelRead?.stopped) {
+    // No decision, including an approval, can buy another attempt or substitute
+    // for the two accepted readings. Close the stopped tree, not a new turn.
+    if (!['cancel', 'reject', 'abandon'].includes(args.decision)) throw new Error('Stopped parallel read: cancel the parent call or resolve with decision=cancel; start a new call to continue');
+    await cancelCall(member, request.assignment.callId, args.note || 'Closed stopped parallel read');
+    request.status = 'resolved'; request.decision = args.decision; request.note = args.note ?? '';
+    return { requestId: request.id, status: 'resolved', callId: request.assignment.callId, action: 'cancelled' };
+  }
   if (request.type === 'review-deadlock') {
     const call = callRecord(request.assignment.callId);
     if (args.decision === 'escalate') return escalateDeadlock(ports, member, request);

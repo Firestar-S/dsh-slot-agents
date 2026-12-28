@@ -1,6 +1,6 @@
 {
   "name": "dsh-slot-agents",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "publishConfig": {
     "access": "public",
     "registry": "https://registry.npmjs.org/"
@@ -54,6 +54,7 @@
     "scripts/build-dashboard.mjs",
     "scripts/migrate-modules.mjs",
     "scripts/seed-modules.mjs",
+    "scripts/seed-parallel-read.mjs",
     "scripts/tool.mjs",
     "scripts/doctor.mjs",
     "cordis.patch.yml",
@@ -86,7 +87,7 @@
     "bench:runtime": "node scripts/bench-runtime.mjs",
     "bench:history": "node scripts/bench-history.mjs",
     "build": "node scripts/build-dashboard.mjs",
-    "prepack": "node scripts/check-pack.mjs && npm run build",
+    "prepack": "node scripts/check-pack.mjs && node scripts/check-shipped-assets.mjs && npm run build",
     "test": "node scripts/verify-summary.mjs test -- node --test \"test/**/*.test.js\"",
     "test:module": "node scripts/verify-summary.mjs module -- node --test test/module/*.test.js",
     "test:integration": "node scripts/verify-summary.mjs integration -- node --test test/module/runtime.test.js test/module/plugin.test.js test/module/dashboard.test.js",

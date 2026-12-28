@@ -163,6 +163,40 @@ async function harness(t, { configure, configureRestoreAdapter } = {}) {
   return { runtime, root, workspace, anchor, adapter, entry, library, invoke, role, planWork, instantiate, runCall, restore };
 }
 
+test('Supervisor publishes one nonterminal preview; verified report retains gaps and advice across reload', async t => {
+  const h = await harness(t);
+  const instanceId = await h.instantiate('preview', 'alpha');
+  const { callId } = await h.invoke(h.root.coordinator, 'call_module', { instanceId, objective: 'Preview', inputs: { question: 'preview' } });
+  const supervisor = h.role(instanceId, 'Supervisor');
+  await h.planWork(supervisor, instanceId, [{ objective: 'Prepare the local preview' }]);
+  await h.invoke(h.role(instanceId, 'Reviewer'), 'submit_review', { verdict: 'approve', feedback: 'Valid' });
+  const { writeFile } = await import('node:fs/promises');
+  await writeFile(`${h.workspace}/preview.html`, 'example');
+  await h.invoke(h.role(instanceId, 'Agent'), 'submit_result', { outputs: { answer: { text: 'private detail' } }, artifacts: ['preview.html'] });
+  const args = { path: 'preview.html', version: 'V2', summary: 'First preview', verificationGap: 'No browser test' };
+  const publish = input => h.invoke(supervisor, 'publish_preview', input, { end: false });
+  await assert.rejects(publish({ ...args, path: '../outside' }), /workspace/);
+  assert.equal((await publish(args)).continueTurn, true);
+  assert.equal((await publish({ ...args, path: './preview.html' })).duplicate, true);
+  assert.equal(supervisor.submitted, false);
+  assert.equal(h.root.coordinator.row.messages.filter(m => m.purpose === 'module-preview').length, 1);
+  assert.equal(h.root.record.requests.length, 0);
+  assert.equal(h.root.registry.callRecord(callId).status, 'running');
+  await h.invoke(supervisor, 'accept_work', { taskId: latestMessage(supervisor).inputs.workId, decision: 'accept' }, { end: false });
+  const notes = { nextAction: 'Director decision', verificationGap: args.verificationGap };
+  await h.invoke(supervisor, 'submit_report', { outputs: { answer: { text: 'private detail' } }, summary: 'Ready', artifacts: ['preview.html'], ...notes });
+  const notice = latestMessage(h.root.coordinator);
+  assert.equal(notice.result.nextAction, notes.nextAction);
+  assert.equal(notice.result.summary, 'Ready');
+  assert.equal(notice.result.verificationGap, args.verificationGap);
+  assert.deepEqual(notice.result.artifacts, ['preview.html']);
+  assert.doesNotMatch(JSON.stringify(notice), /private detail/);
+  const restored = (await h.restore()).root.registry.callRecord(callId);
+  assert.equal(restored.result.nextAction, notes.nextAction);
+  assert.equal(restored.previews.length, 1);
+  assert.equal(restored.acceptance, 'pending');
+});
+
 test('readOnly work narrows the Agent native tools to the reviewed executionTools', async t => {
   const h = await harness(t, { configure: async module => { module.positions.worker.tools = { allow: ['read', 'write'], deny: [] }; } });
   const instanceId = await h.instantiate('readonly', 'alpha');

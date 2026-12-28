@@ -4,8 +4,7 @@ import { rawHash } from '../store/crypto.js';
 import { normalizeModuleSpec } from './spec.js';
 import { normalizeSkillSpec, normalizeDocumentSpec, normalizeToolSpec } from './assets.js';
 import { normalizeExactRef, normalizePort, normalizeBinding } from './ports.js';
-import { createExecutionPlan } from './execution-plan.js';
-import { createCompositionPlan } from './wiring.js';
+import { preflightModule } from './preflight.js';
 
 const normalizers = Object.freeze({ modules: normalizeModuleSpec, skills: normalizeSkillSpec, documents: normalizeDocumentSpec, tools: normalizeToolSpec });
 const own = (value, key) => Object.hasOwn(value, key);
@@ -54,6 +53,33 @@ function diff(oldValue, newValue, path = '') {
     return result;
   }
   return [{ op: 'replace', path: path || '/', previous: clone(oldValue), value: clone(newValue) }];
+}
+// Merge immutable JSON data, never mutate the base or traverse inherited keys.
+function applyPatch(value, patch) {
+  if (!object(patch)) return patch;
+  const merged = new Map(Object.entries(object(value) ? value : {}));
+  for (const [key, next] of Object.entries(patch)) {
+    assert(!['__proto__', 'prototype', 'constructor'].includes(key), `Unsafe patch key: ${key}`);
+    if (next === null) merged.delete(key);
+    else merged.set(key, applyPatch(merged.get(key), next));
+  }
+  return Object.fromEntries(merged);
+}
+function inventory(files) {
+  return Object.entries(files).map(([path, content]) => ({ path, bytes: Buffer.byteLength(content), sha256: rawHash(content) }));
+}
+function semanticRisks(changes) {
+  const risks = [];
+  for (const { op, path, previous, value } of changes) {
+    if (op === 'remove') risks.push({ path, type: 'removed-field' });
+    if (/\/(context|text|reviewCriteria)$/.test(path) && previous && !value?.includes(previous)) {
+      risks.push({ path, type: 'text-rewritten', before: previous.length, after: value?.length ?? 0 });
+    }
+    if (/^\/(tools|entry|extends|uses|wiring|limits|interface|inputSchema|outputSchema|timeoutMs)(\/|$)|^\/positions\/[^/]+(\/(role|tools|skills|documents|inputs|outputs|consumes|produces|reviewCriteria)(\/|$)|$)/.test(path)) {
+      risks.push({ path, type: 'authority-or-contract' });
+    }
+  }
+  return risks;
 }
 function draftTools(definition, files, errors) {
   const tools = definition.tools ?? {};
@@ -134,8 +160,41 @@ export class ModuleAuthoring {
     return clone(value);
   }
 
-  async preview(draftId) {
+  async derivePatch(kind, { base, patch, files = {}, replaces = null }) {
+    assert(own(normalizers, kind) && object(patch), 'Patch requires a native kind and object patch');
+    const ref = normalizeExactRef(base);
+    const source = await this.library.resolve(kind, ref);
+    const body = applyPatch(source.body, clone(patch));
+    for (const key of ['id', 'format', 'version']) assert(body[key] === source.body[key], `Patch cannot change ${key}`);
+    // Exact base pins all inherited bytes. Never copy binary resources or scripts into the model transcript.
+    return this.draft(kind, body, files, { base: ref, replaces, provenance: { kind: 'merge-patch', inheritAttachments: true } });
+  }
+
+  async preview(draftId) { return (await this.#review(draftId)).preview; }
+
+  async #review(draftId) {
     const draft = this.get(draftId), errors = [], unresolvedReferences = [], references = [], checks = [];
+    let expectedHead = null, baseFiles = null, definitionDiff = [];
+    if (draft.base) {
+      baseFiles = { available: false };
+      try {
+        const base = await this.library.resolve(draft.kind, draft.base, { withAttachments: true });
+        definitionDiff = diff(base.body, draft.definition);
+        expectedHead = base.scope === 'global' ? null : base.hash;
+        assert(base.attachments instanceof Map, 'Verified base attachment inventory unavailable');
+        const originals = Object.fromEntries(base.attachments);
+        baseFiles = { available: true, files: inventory(originals) };
+        if (draft.provenance?.kind === 'merge-patch' && draft.provenance.inheritAttachments === true) {
+          draft.files = { ...originals, ...draft.files };
+        }
+      } catch (error) { errors.push({ path: 'base', message: error.message }); }
+    } else definitionDiff = [{ op: 'add', path: '/', value: clone(draft.definition) }];
+    try {
+      const latest = await this.library.latest(draft.kind, draft.definition.id);
+      if (latest.hash !== draft.base?.hash) errors.push({ path: 'base', message: 'Existing asset: pin the exact latest base before publishing an update' });
+    } catch (error) {
+      if (draft.base || error.code !== 'PACKAGE_NOT_FOUND') errors.push({ path: 'base', message: error.message });
+    }
     const addRef = (kind, raw, path) => references.push({ kind, ref: normalizeExactRef(raw), path });
     const auditPorts = (ports, path) => {
       for (const [name, port] of Object.entries(ports ?? {})) if (own(port, 'default')) {
@@ -164,18 +223,16 @@ export class ModuleAuthoring {
         // Inherited declarations execute from the derived package, not from the
         // base package. Their resources must therefore be reviewed draft bytes.
         if (draft.definition.extends) draftTools(compiled, draft.files, errors);
-        const auditCompiled = (module, prefix = '') => {
+        preflightModule(compiled, this.toolRegistry, (module, prefix, execution, composition) => {
           for (const reference of module.compiled.references) {
             const kinds = { document: 'documents', skill: 'skills', module: 'modules', tool: 'tools' };
             const path = `${prefix}${reference.path}`;
             if (kinds[reference.kind]) addRef(kinds[reference.kind], reference.ref, path);
             else unresolvedReferences.push({ path, ref: reference.ref, message: 'Reference type has no native catalog resolver; host contract is required' });
           }
-          const execution = createExecutionPlan(module, this.toolRegistry); checks.push({ check: 'execution-plan', path: prefix || 'module', valid: true, entry: execution.module.entry });
-          const composition = createCompositionPlan(module); checks.push({ check: 'composition', path: prefix || 'module', valid: true, order: composition.order });
-          for (const [alias, child] of Object.entries(module.compiled.modules)) auditCompiled(child, `${prefix}uses.${alias}.`);
-        };
-        auditCompiled(compiled);
+          if (execution) checks.push({ check: 'execution-plan', path: prefix || 'module', valid: true, entry: execution.module.entry });
+          if (composition) checks.push({ check: 'composition', path: prefix || 'module', valid: true, order: composition.order });
+        });
       } catch (error) { errors.push({ path: 'module', message: error.message }); }
     } else if (draft.kind === 'skills') draftTools(draft.definition, draft.files, errors);
     else if (draft.kind === 'tools' && !own(draft.files, draft.definition.entry)) {
@@ -185,18 +242,18 @@ export class ModuleAuthoring {
       try { await this.library.resolve(reference.kind, reference.ref); }
       catch (error) { unresolvedReferences.push({ ...reference, message: error.message }); }
     }
-    let definitionDiff = [], baseFiles = null;
-    if (draft.base) {
-      try {
-        const base = await this.library.resolve(draft.kind, draft.base);
-        definitionDiff = diff(base.body, draft.definition);
-        baseFiles = { available: false, reason: 'Additional base package files are not implicitly copied; supply their reviewed bytes explicitly' };
-      } catch (error) { errors.push({ path: 'base', message: error.message }); }
-    } else definitionDiff = [{ op: 'add', path: '/', value: clone(draft.definition) }];
-    const files = Object.entries(draft.files).map(([path, content]) => ({ path, bytes: Buffer.byteLength(content), sha256: rawHash(content) }));
-    return { draftId: draft.id, kind: draft.kind, definition: draft.definition, contentHash: draft.contentHash, base: draft.base, provenance: draft.provenance ?? null,
-      diff: definitionDiff, baseFiles, files, checks, unresolvedReferences, errors, valid: errors.length === 0 && unresolvedReferences.length === 0,
+    const files = inventory(draft.files), risks = semanticRisks(definitionDiff);
+    const byPath = items => Object.fromEntries(items.map(item => [item.path, item.sha256]));
+    const fileDiff = diff(byPath(baseFiles?.files ?? []), byPath(files));
+    if (draft.base) for (const change of fileDiff) {
+      if (change.op === 'remove') errors.push({ path: change.path, message: 'Missing base attachment; supply its bytes or use an incremental patch' });
+      else risks.push({ path: change.path, type: 'attachment-changed' });
+    }
+    const reviewHash = risks.length ? sha256({ contentHash: draft.contentHash, risks }) : null;
+    const preview = { draftId: draft.id, kind: draft.kind, definition: draft.definition, contentHash: draft.contentHash, base: draft.base, provenance: draft.provenance ?? null,
+      diff: definitionDiff, baseFiles, files, fileDiff, risks, reviewHash, checks, unresolvedReferences, errors, valid: errors.length === 0 && unresolvedReferences.length === 0,
       authoredCodeExecuted: false, approvalRequired: true };
+    return { preview, files: draft.files, expectedHead };
   }
 
   discard(draftId, { reason = '' } = {}) {
@@ -211,18 +268,21 @@ export class ModuleAuthoring {
     return clone(draft);
   }
 
-  async publish(draftId, { approvedBy, expectedHash, approval } = {}) {
+  async publish(draftId, { approvedBy, expectedHash, approval, reviewedRisks } = {}) {
     const draft = this.get(draftId);
+    assert(draft.status === 'pending', 'Only pending drafts can be published');
     assert(nonempty(approvedBy), 'Explicit host-approved identity is required');
     assert(expectedHash === draft.contentHash, 'Publication expectedHash does not match exact draft content');
     assert(await this.authorizePublish({ draftId, kind: draft.kind, assetId: draft.definition.id, contentHash: draft.contentHash, approvedBy, approval }) === true, 'Host publication approval denied');
-    const preview = await this.preview(draftId);
+    const { preview, files, expectedHead } = await this.#review(draftId);
     assert(preview.valid, `Draft preview has unresolved contracts: ${[...preview.errors, ...preview.unresolvedReferences].map(item => item.message).join('; ')}`);
+    assert(!preview.reviewHash || reviewedRisks === preview.reviewHash, 'Explicit human review of semantic risks required');
     // Re-read after asynchronous approval/preview: no approval survives mutation.
-    const current = this.stored(draftId); assert(current.contentHash === expectedHash, 'Draft changed after approval');
-    const entry = await this.library.put(current.kind, current.definition, { files: current.files });
+    const current = this.stored(draftId);
+    assert(current.status === 'pending' && preview.contentHash === expectedHash && this.get(draftId).contentHash === expectedHash, 'Draft changed after approval');
+    const entry = await this.library.put(draft.kind, draft.definition, { files, expectedHead });
     this.record.assetPublications.push({ draftId, contentHash: current.contentHash, kind: current.kind, ref: { id: entry.id, revision: entry.revision, hash: entry.hash },
-      provenance: current.provenance ?? null, approvedBy, publishedAt: Date.now() });
+      provenance: current.provenance ?? null, base: draft.base, reviewedRisks: preview.reviewHash, approvedBy, publishedAt: Date.now() });
     current.status = 'published';
     current.publishedAt = Date.now();
     return entry;

@@ -37,9 +37,14 @@ test('a direct child request carries a resolve_request reminder to its parent Su
     if (['queued', 'sent', 'unconfirmed'].includes(item.state)) item.state = 'cancelled';
   }
   parentSupervisor.busy = false; parentSupervisor.assignment = null; parentSupervisor.deliveryId = null;
-  const tick = await c.runtime.tick(c.root.id);
+  c.root.record.userPaused = true;
+  await c.runtime.tickAll();
+  assert.equal(pending.reminderCount ?? 0, 0);
+  c.root.record.userPaused = false;
+  // Use only the production watchdog entry; overlapping timers share the tick.
+  const [[tick]] = await Promise.all([c.runtime.tickAll(), c.runtime.tickAll()]);
   assert.equal(tick.overdueRequests.length, 1);
-  await c.runtime.kick(c.root); await c.drain(c.runtime);
+  await c.runtime.tickAll();
   const reminders = parentSupervisor.row.messages.filter(message => message?.inputs?.request?.requestId === request.requestId);
   assert.equal(reminders.length, 2);
   assert.equal(pending.reminderCount, 1);

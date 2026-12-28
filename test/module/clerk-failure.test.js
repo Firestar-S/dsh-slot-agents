@@ -57,7 +57,10 @@ test('abandon-delivery unpauses a root stuck on a call-less unconfirmed query', 
   h.root.record.paused = true; h.root.record.pauseReason = 'Role turn ended without verified handoff';
   await h.runtime.save(h.root);
 
-  const result = await h.runtime.recover(h.root, h.root.coordinator, { decision: 'abandon-delivery', deliveryId: 'delivery-stuck', reason: 'Clerk never reported' });
+  const args = { decision: 'abandon-delivery', deliveryId: 'delivery-stuck', reason: 'Clerk never reported' };
+  await assert.rejects(h.runtime.recover(h.root, h.root.coordinator, args), /explicit human decision/);
+  const preview = h.runtime.recoveryAdmin.preview(h.root, args);
+  const result = await h.runtime.recoveryAdmin.confirm(h.root, args, preview.token);
 
   assert.equal(result.paused, false);
   assert.equal(h.root.record.paused, false);

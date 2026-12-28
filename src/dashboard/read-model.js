@@ -1,4 +1,8 @@
 import { clone } from '../store/canonical.js';
+import { deliveryView } from '../runtime/delivery-view.js';
+import { parallelReadView } from '../runtime/parallel-read.js';
+import { inspectRecovery } from '../runtime/module-recovery.js';
+import { workIssues } from '../runtime/work-issues.js';
 import { CALL_TERMINAL, DELIVERY_PENDING } from '../core/taxonomy.js';
 
 
@@ -56,6 +60,13 @@ export function sessionState({ live, hostStatus, runtimeBusy, pendingDeliveries,
 export async function dashboardReadModel(ctx, runtime, root) {
   const status = runtime.status(root.id);
   const record = root.record;
+  let issues;
+  try {
+    issues = status.paused ? inspectRecovery({ ...root, members: runtime.members }).issues
+      : workIssues(root.id, record, null, status.supervision);
+  } catch {
+    issues = [{ kind: 'unknown', owner: '管理员', title: '无法读取完整恢复依据', next: '保留现场并刷新检查。确认工作状态前不要重复派发。' }];
+  }
   const taskRows = status.tasks ?? [];
   const recordsById = new Map((record.moduleCalls ?? []).map(call => [call.id, call]));
   const queueByCall = new Map();
@@ -76,6 +87,7 @@ export async function dashboardReadModel(ctx, runtime, root) {
   const heldCallIds = new Set();
   const calls = (status.calls ?? []).map(summary => {
     const call = recordsById.get(summary.id) ?? summary;
+    const parallelRead = parallelReadView(record, call);
     const queue = queueByCall.get(summary.id);
     const owners = ownersByCall.get(summary.id) ?? [];
     if (summary.status === 'queued') {
@@ -84,6 +96,8 @@ export async function dashboardReadModel(ctx, runtime, root) {
     }
     return { ...pick(summary, ['id', 'instanceId', 'ownerId', 'parentCallId', 'objective', 'status', 'acceptance', 'stall', 'queuedAt']),
       ...pick(call, ['taskId', 'createdAt', 'updatedAt', 'finishedAt']),
+      ...(parallelRead ? { parallelRead } : {}),
+      ...(call.result || call.previews?.length ? { delivery: deliveryView(call) } : {}),
       queuePosition: queue && queue.instanceId === summary.instanceId ? queue.position : null,
       taskGroupIds: owners.map(task => task.id) };
   });
@@ -107,7 +121,7 @@ export async function dashboardReadModel(ctx, runtime, root) {
   for (const delivery of record.deliveries ?? []) if (!descriptors.has(delivery.sessionId)) descriptors.set(delivery.sessionId,
     { id: delivery.sessionId, instanceId: delivery.assignment?.instanceId ?? null, callId: delivery.callId ?? null });
   descriptors.set(root.id, { id: root.id, role: 'Coordinator', instanceId: null });
-  const sessions = await Promise.all([...descriptors.values()].map(async descriptor => {
+  const sessions = [...descriptors.values()].map(descriptor => {
     const member = descriptor.id === root.id ? root.coordinator : runtime.members?.get(descriptor.id);
     const agent = member?.row?.agent;
     const live = !!agent && (descriptor.id === root.id || member.rootId === root.id) && ctx.agents.get(descriptor.id) === agent && !member.row.disposed;
@@ -122,7 +136,16 @@ export async function dashboardReadModel(ctx, runtime, root) {
       ...sessionState({ live, hostStatus, runtimeBusy, pendingDeliveries, callStatus,
         rootEnabled: status.enabled, rootPaused: status.paused }),
       assignment: live && member.assignment ? assignment(member.assignment) : null,
-      contextUsage: live ? await contextUsage(runtime, descriptor.id) : null };
+      contextUsage: null };
+  });
+  // Keep the captured status consistent and bound Host projection queries per read.
+  const liveSessions = sessions.filter(session => session.live);
+  let cursor = 0;
+  await Promise.all(Array.from({ length: Math.min(liveSessions.length, 4) }, async () => {
+    while (cursor < liveSessions.length) {
+      const session = liveSessions[cursor++];
+      session.contextUsage = await contextUsage(runtime, session.id);
+    }
   }));
   const taskView = task => ({
     ...pick(task, ['id', 'state', 'createdAt', 'archivedAt', 'provisional', 'callIds', 'instanceIds']),
@@ -132,7 +155,7 @@ export async function dashboardReadModel(ctx, runtime, root) {
     heldCallIds: (task.callIds ?? []).filter(id => heldCallIds.has(id)),
   });
   return { ...pick(status, ['rootId', 'version', 'enabled', 'paused', 'pauseReason', 'userPaused']),
-    tasks: taskRows.map(taskView),
+    issues, deferredWorkers: [...(root.deferredWorkers ?? [])], tasks: taskRows.map(taskView),
     instances: (status.instances ?? []).map(instance => ({ ...pick(instance, ['id', 'alias', 'ownerId', 'ownerGroupId', 'status', 'activeCallIds', 'queuedCallIds', 'contextPressure']),
       canRetryInstantiation: status.enabled === true && status.paused !== true && instance.ownerId === root.id && instance.status === 'creating' && !!runtime.members?.get(record.rootProvisionerId) &&
         !pendingInstances.has(instance.id) })),

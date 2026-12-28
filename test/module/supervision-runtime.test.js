@@ -60,9 +60,29 @@ test('supervision tick reports context pressure and never rewrites governance se
   assert.match(h.followups.at(-1).text, /clean context/);
   assert.equal(h.runtime.members.get('sess-reviewer').row.agent.session.snapshotEvents().length, 500, 'session is not silently pruned');
   assert.equal(h.runtime.status('root').instances.find(item => item.id === instance.id).contextPressure.over, true);
-  // Repeated ticks do not spam identical advice.
+  // Restore the persisted shape; growth is not a new episode.
+  const live = h.root.registry.instance(instance.id);
+  live.contextPressure = JSON.parse(JSON.stringify(live.contextPressure));
+  h.runtime.members.get(descriptor.id).row.agent.session.snapshotEvents = () => new Array(600);
   await h.runtime.tick('root');
+  assert.equal(live.contextPressure.events, 600);
   assert.equal(h.followups.filter(item => JSON.parse(item.text).purpose === 'context-pressure').length, 1);
+});
+
+test('growing event counts in a busy team update the board without waking the Coordinator', async t => {
+  const h = await harness(t), { instance, call } = instanceWithCall(h.root);
+  let count = 399;
+  const descriptor = { id: 'busy-seat', role: 'Supervisor', ownerId: 'root', supervisorId: 'root', position: 'supervisor', instanceId: instance.id };
+  h.root.record.sessions.push(descriptor);
+  h.runtime.members.set('busy-seat', { ...descriptor, rootId: 'root',
+    row: { agent: { session: { snapshotEvents: () => new Array(count) } }, async dispose() {} } });
+  for (count of [399, 411, 421, 436, 451, 456, 466, 473, 481, 491, 600]) {
+    const result = await h.runtime.tick('root');
+    assert.equal(result.contextPressure.length, count === 411 ? 1 : 0);
+  }
+  assert.equal(h.root.registry.instance(instance.id).contextPressure.events, 600);
+  assert.equal(h.root.registry.callRecord(call.id).status, 'running');
+  assert.equal(h.followups.filter(item => JSON.parse(item.text).purpose === 'context-pressure').length, 0);
 });
 
 test('supervision tick announces a paused root once and never mutates its calls', { timeout: 10000 }, async t => {

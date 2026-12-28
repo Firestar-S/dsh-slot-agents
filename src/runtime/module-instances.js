@@ -4,10 +4,13 @@ import { normalizeModuleSpec, normalizeExactRef } from '../module/spec.js';
 import { CALL_TERMINAL } from '../core/taxonomy.js';
 import { normalizeBindings } from '../module/ports.js';
 import { assignmentOperation } from './assignment-types.js';
+import { reportNotes } from './delivery-view.js';
 import { normalizeAuthorization } from './capability-policies.js';
+import { callIndexes } from './call-index.js';
 import { ROLE } from '../core/roles.js';
 import { validateMaterials } from './material-access.js';
 import { normalizeResultRefs } from './result-reference.js';
+import { validateReadState } from './parallel-read.js';
 
 
 const MAX_QUEUED_CALLS = 32;
@@ -131,6 +134,9 @@ export class ModuleInstances {
         assert(instance.pendingCall && typeof instance.pendingCall === 'object', 'Invalid pending call');
         assert(instance.pendingCall.isolation === undefined, 'Cannot promote an isolated call');
         string(instance.pendingCall.oldCallId, 'pendingCall.oldCallId');
+        if (instance.pendingCall.promotionId !== undefined) string(instance.pendingCall.promotionId, 'pendingCall.promotionId');
+        if (instance.pendingCall.waitForAcceptedCallId !== undefined) string(instance.pendingCall.waitForAcceptedCallId, 'pendingCall.waitForAcceptedCallId');
+        if (instance.pendingCall.readOnly !== undefined) assert(typeof instance.pendingCall.readOnly === 'boolean', 'Invalid pending call readOnly');
         string(instance.pendingCall.objective, 'pendingCall.objective');
         assert(Array.isArray(instance.pendingCall.taskIds) && instance.pendingCall.taskIds.every(value => typeof value === 'string'), 'pendingCall.taskIds must be strings');
         strings(instance.pendingCall.constraints, 'pendingCall.constraints');
@@ -152,7 +158,7 @@ export class ModuleInstances {
       }
       ids.set(instance.id, instance);
     }
-    const active = new Map(), queued = new Map();
+    const { active, queued } = callIndexes(calls);
     for (const call of calls) {
       if (!call || callIds.has(call.id) || ids.has(call.id) || !ids.has(call.instanceId)) throw new Error('Invalid module call identity');
       string(call.id, 'call id'); callIds.add(call.id);
@@ -200,6 +206,7 @@ export class ModuleInstances {
       if (call.promotion !== undefined) {
         assert(call.promotion && typeof call.promotion === 'object' && !Array.isArray(call.promotion), 'Invalid promotion state');
         string(call.promotion.id, 'promotion.id');
+        if (call.promotion.waitForAcceptedCallId !== undefined) string(call.promotion.waitForAcceptedCallId, 'promotion.waitForAcceptedCallId');
         string(call.promotion.alias, 'promotion.alias');
         assert(Array.isArray(call.promotion.taskIds) && call.promotion.taskIds.every(value => typeof value === 'string'), 'promotion.taskIds must be strings');
         if (call.promotion.instanceId !== undefined) string(call.promotion.instanceId, 'promotion.instanceId');
@@ -208,16 +215,8 @@ export class ModuleInstances {
       if (!CALL_TERMINAL.has(call.status) && !Object.hasOwn(CALL_TRANSITIONS, call.status)) throw new Error('Invalid module call state');
       if (!['pending', 'accepted', 'rejected'].includes(call.acceptance)) throw new Error('Invalid output acceptance');
       if (call.acceptance !== 'pending' && call.status !== 'succeeded') throw new Error('Only succeeded output may be accepted/rejected');
-      if (call.status === 'queued') {
-        assert(!(active.get(call.instanceId) ?? []).includes(call.id), 'Queued call cannot be active');
-        const list = queued.get(call.instanceId) ?? [];
-        assert(list.length < MAX_QUEUED_CALLS, `Call queue exceeds ${MAX_QUEUED_CALLS} entries`);
-        list.push(call.id); queued.set(call.instanceId, list);
-      } else if (!CALL_TERMINAL.has(call.status)) {
-        const list = active.get(call.instanceId) ?? [];
-        assert(list.length < 1, 'Concurrent calls exceed the one-active-call invariant');
-        list.push(call.id); active.set(call.instanceId, list);
-      }
+      assert((queued.get(call.instanceId)?.length ?? 0) <= MAX_QUEUED_CALLS, `Call queue exceeds ${MAX_QUEUED_CALLS} entries`);
+      assert((active.get(call.instanceId)?.length ?? 0) <= 1, 'Concurrent calls exceed the one-active-call invariant');
       assert(instance.status !== 'creating', 'Creating instance cannot have calls');
       assert(call.definitionHash === instance.definitionHash && call.bindingsHash === instance.bindingsHash && equal(call.moduleRef, instance.moduleRef), 'Call definition/bindings/reference identity mismatch');
       assert(equal(call.outputContract, instance.module.interface.outputs), 'Call output contract mismatch');
@@ -274,6 +273,10 @@ export class ModuleInstances {
       }
     }
     const callsById = new Map(calls.map(call => [call.id, call]));
+    for (const call of calls) {
+      const module = ids.get(call.instanceId).module;
+      if (call.parallelRead || module.parallelRead) validateReadState(call, module, callsById);
+    }
     for (const call of calls) if (call.parentCallId !== null) {
       const parent = callsById.get(call.parentCallId), instance = ids.get(call.instanceId);
       assert(parent && parent.instanceId !== call.instanceId, 'Invalid parent call relationship');
@@ -379,7 +382,10 @@ export class ModuleInstances {
     const queue = queueOf(instance), active = instance.activeCallIds;
     if (!queue.length) return null;
     if (active.length > 0) return null;
-    const callId = queue.find(id => eligible(this.callRecord(id)));
+    const callId = queue.find(id => {
+      const candidate = this.callRecord(id);
+      return !candidate.promotion && eligible(candidate);
+    });
     if (!callId) return null;
     const call = this.callRecord(callId);
     if (call.status !== 'queued') throw new Error('Queued-call index mismatch');
@@ -392,6 +398,11 @@ export class ModuleInstances {
     const call = this.callRecord(callId, ownerId);
     if (call.status !== 'queued') throw new Error('Only a queued call can be cancelled before start');
     const instance = this.instance(call.instanceId);
+    // All cancellation paths (including task cancellation and recovery) revoke the reservation.
+    for (const target of this.record.moduleInstances) {
+      if (target.pendingCall?.oldCallId === callId) delete target.pendingCall;
+    }
+    delete call.promotion;
     instance.queuedCallIds = queueOf(instance).filter(id => id !== callId);
     call.status = 'cancelled'; call.finishedAt = this.now(); call.updatedAt = call.finishedAt; call.cancelReason = reason;
     instance.status = instance.activeCallIds.length || instance.queuedCallIds.length ? 'busy' : 'idle';
@@ -430,14 +441,14 @@ export class ModuleInstances {
     }
     return clone(call);
   }
-  complete(callId, { outputs = {}, evidence = [], artifacts = [], summary = '', attachments = [], workResults = [], reportPath } = {}) {
+  complete(callId, { outputs = {}, evidence = [], artifacts = [], summary = '', attachments = [], workResults = [], reportPath, nextAction, verificationGap } = {}) {
     const call = this.callRecord(callId), instance = this.instance(call.instanceId);
     if (instance.status !== 'busy' || !instance.activeCallIds.includes(call.id) || !CALL_TRANSITIONS[call.status]?.includes('succeeded')) throw new Error('Inactive, late or non-running module call result');
     // Output ports have no instance/call binding phase; all are checked here.
     const normalized = normalizeBindings(call.outputContract, outputs);
     if (!Array.isArray(evidence) || !Array.isArray(artifacts) || !Array.isArray(attachments) || !Array.isArray(workResults) || typeof summary !== 'string') throw new TypeError('Invalid module result');
     if (reportPath !== undefined) string(reportPath, 'reportPath');
-    call.result = { status: 'succeeded', outputs: normalized, evidence: clone(evidence), artifacts: clone(artifacts), summary,
+    call.result = { status: 'succeeded', outputs: normalized, evidence: clone(evidence), artifacts: clone(artifacts), summary, ...reportNotes({ nextAction, verificationGap }),
       ...(attachments.length ? { attachments: clone(attachments) } : {}),
       ...(workResults.length ? { workResults: clone(workResults) } : {}),
       ...(reportPath ? { reportPath } : {}) };
@@ -460,28 +471,32 @@ export class ModuleInstances {
     if (call.status !== 'succeeded' || (requireAccepted && call.acceptance !== 'accepted')) throw new Error('Call output is not consumable');
     return clone(call.result);
   }
-  retire(instanceId, ownerId, reason = 'Owning task group retired') {
+  retire(instanceId, ownerId, reason = 'Owning task group retired', batchId = randomUUID()) {
     const instance = this.instance(instanceId, ownerId);
     if (queueOf(instance).length) throw new Error('Cancel all queued calls before retiring instance');
     if (instance.status === 'busy') throw new Error('Finish or cancel all active calls before retiring instance');
     if (instance.status !== 'retired') {
+      instance.retirementBatchId = string(batchId, 'retirement batch');
       instance.status = 'retired'; instance.retiredAt = this.now(); instance.retirementReason = reason;
     }
     return clone(instance);
   }
   /** Turn a retired instance back into an idle seat. Role sessions are resumed by
    * the runtime; this registry mutation only owns the durable status transition. */
-  reactivate(instanceId, ownerId, reason = 'Task continuation') {
+  reactivate(instanceId, ownerId, reason = 'Task continuation', { checkOnly = false } = {}) {
     const instance = this.instance(instanceId, ownerId);
     if (instance.status !== 'retired') throw new Error('Instance is not retired');
+    if (this.record.moduleInstances.some(item => item.ownerId === instance.ownerId && item.alias === instance.alias && item.status !== 'retired'))
+      throw new Error(`Instance alias "${instance.alias}" already exists for owner`);
     if ((instance.activeCallIds ?? []).length) throw new Error('Instance still has active calls');
     if (queueOf(instance).length) throw new Error('Instance still has queued calls');
     const children = this.record.moduleInstances.filter(child => child.ownerGroupId === instanceId && child.status !== 'retired');
     if (children.some(child => ['busy', 'creating'].includes(child.status))) throw new Error('Settle child instances before reactivation');
-    instance.retirementHistory ??= [];
-    instance.retirementHistory.push({ retiredAt: instance.retiredAt ?? null, retirementReason: instance.retirementReason ?? null,
-      reactivatedAt: this.now(), reason });
-    delete instance.retiredAt; delete instance.retirementReason;
+    if (checkOnly) return;
+    instance.retirementHistory = [...(instance.retirementHistory ?? []), {
+      retiredAt: instance.retiredAt ?? null, retirementReason: instance.retirementReason ?? null,
+      reactivatedAt: this.now(), reason }];
+    delete instance.retiredAt; delete instance.retirementReason; delete instance.retirementBatchId;
     instance.status = 'idle'; instance.activeCallIds = [];
     return clone(instance);
   }

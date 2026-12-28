@@ -24,6 +24,40 @@ test('inspect exposes host recovery facts without mutating paused record', () =>
   assert.equal(canonical(root.record), before);
 });
 
+test('FIFO calls need no delivery; occupied calls and queued deliveries are distinct', () => {
+  const root = fixture(), instance = root.record.moduleInstances[0];
+  instance.queuedCallIds = ['z', 'a'];
+  for (const id of instance.queuedCallIds) root.record.moduleCalls.push({ id, instanceId: instance.id, ownerId: 'root', status: 'queued' });
+  const facts = inspectRecovery(root);
+  assert.equal(facts.canResumeQueued, true);
+  assert.deepEqual(facts.activeCalls.map(item => item.callId), ['call']);
+  assert.deepEqual(facts.queuedCalls.map(item => item.callId), ['z', 'a']);
+  for (const invalid of [undefined, null, ['a', 'z'], ['z', 'z'], ['a'], ['z', 'a', 'missing']]) {
+    if (invalid === undefined) delete instance.queuedCallIds; else instance.queuedCallIds = invalid;
+    assert.equal(inspectRecovery(root).canResumeQueued, false);
+  }
+  instance.queuedCallIds = ['z', 'a'];
+  instance.activeCallIds = []; root.record.moduleCalls.shift(); root.record.deliveries = [];
+  assert.equal(inspectRecovery(root).canResumeQueued, true);
+  root.record.moduleCalls[0].ownerId = 'wrong';
+  assert.equal(inspectRecovery(root).canResumeQueued, false);
+});
+
+test('stale promotion targets, changed gates and partially committed starts block resume', () => {
+  const root = fixture();
+  root.record.moduleInstances[0].queuedCallIds = ['q'];
+  root.record.moduleCalls.push({ id: 'q', ownerId: 'root', instanceId: 'instance', status: 'queued',
+    promotion: { id: 'p', instanceId: 'next', waitForAcceptedCallId: 'call' } });
+  const pending = { oldCallId: 'q', promotionId: 'p', waitForAcceptedCallId: 'call' };
+  const next = { id: 'next', ownerId: 'root', status: 'idle', activeCallIds: [], pendingCall: pending };
+  root.record.moduleInstances.push(next);
+  assert.equal(inspectRecovery(root).canResumeQueued, true);
+  for (const patch of [{ targetCallId: 'already-started' }, { waitForAcceptedCallId: 'other' }, { promotionId: 'stale' }]) {
+    next.pendingCall = { ...pending, ...patch };
+    assert.ok(inspectRecovery(root).orphanFacts.some(item => item.type === 'invalid-pending-promotion'));
+  }
+});
+
 function parallelFixture() {
   const root = fixture(), instance = root.record.moduleInstances[0];
   instance.activeCallIds = ['call', 'call-2'];

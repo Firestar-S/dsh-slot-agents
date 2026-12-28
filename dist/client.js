@@ -655,12 +655,14 @@ function MemberCards({ sessions, openSession, onRenameMember }) {
     const custom = label !== roleAndPosition;
     return h('article', { className: 'sa-member', key: member.id, 'data-tone': roleTone[member.role] ?? 'gray',
       title: member.id ? `${label}${custom ? ` · ${roleAndPosition}` : ''} (${member.id}) · ${member.stateReason || '角色会话'} · 双击打开对应对话` : (member.stateReason || '角色会话不可用'),
-      onDoubleClick: () => member.id ? openSession(member.id) : undefined },
+      onDoubleClick: event => { if (member.id && !event?.target?.closest?.('button')) openSession?.(member.id); } },
       h('div', { className: 'sa-member-head' },
         h('strong', null, label),
         StatusPill({ tone: sessionStateTone(state), label: saSessionStateLabel(state) })),
       h('div', { className: 'sa-member-meta' }, [custom ? roleAndPosition : null, member.stateReason || '状态原因不可用'].filter(Boolean).join(' · ')),
       member.contextUsage ? ContextMeter({ usage: member.contextUsage }) : h('div', { className: 'sa-muted' }, contextLabel(member.contextUsage)),
+      member.id && typeof openSession === 'function' ? h('button', { type: 'button', className: 'sa-btn sa-btn-sm',
+        'aria-label': `查看对话：${label}`, onClick: () => openSession(member.id) }, '查看对话') : null,
       member.role === 'Agent' && typeof onRenameMember === 'function'
         ? h('button', { type: 'button', className: 'sa-btn sa-btn-sm', onClick: event => { event?.stopPropagation?.(); onRenameMember(member); } }, '改名')
         : null);
@@ -693,6 +695,7 @@ function CallToolbar({ query, status, mode, statuses, onQuery, onStatus, onMode 
     h('input', { type: 'search', 'aria-label': '搜索调用', placeholder: '搜索调用、目标或实例', value: query, onChange: event => onQuery(event.target.value) }),
     h('select', { 'aria-label': '调用状态', value: status, onChange: event => onStatus(event.target.value) },
       ...['all', ...statuses].map(value => h('option', { key: value, value }, value === 'all' ? '全部' : saStatusLabel(value)))),
+    query || status !== 'all' ? h('button', { type: 'button', className: 'sa-btn sa-btn-sm', onClick: () => { onQuery(''); onStatus('all'); } }, '清除筛选') : null,
     ...['list', 'board'].map(value => h('button', { key: value, type: 'button', className: 'sa-btn sa-btn-sm', 'aria-pressed': mode === value, onClick: () => onMode(value) }, value === 'list' ? '列表视图' : '看板视图')));
 }
 function CallCollection({ calls, mode, renderCall }) {
@@ -702,16 +705,21 @@ function CallCollection({ calls, mode, renderCall }) {
     h('h3', null, saStatusLabel(status)), ...calls.filter(call => call.status === status).map(renderCall))));
 }
 function RequestInbox({ state, rootId, busy, disabled, resolve }) {
-  const requests = (state.requests ?? []).filter(item => item.status === 'open');
+  const actionable = item => canResolve(item, rootId, state.calls, state.sessions);
+  const requests = (state.requests ?? []).filter(item => item.status === 'open').sort((a, b) => Number(actionable(b)) - Number(actionable(a)));
+  const names = new Map((state.sessions ?? []).map(s => [s.id, memberDisplayName(s)]));
+  const caption = id => id === rootId ? '你' : names.get(id) || id || '未知岗位';
   return h('div', null, requests.length ? null : h('p', { className: 'sa-muted' }, '没有待处理请求。'),
-    ...requests.map(item => h('article', { className: 'sa-row', key: item.id },
+    ...requests.map(item => h('article', { className: 'sa-row sa-request-row', key: item.id },
       h('div', { className: 'sa-row-main' },
         h('div', { className: 'sa-row-title' }, `${workbenchRequestTypeLabel(item.type)} · ${item.reason ?? item.id}`),
-        h('div', { className: 'sa-row-meta' }, `${item.id} · ${item.from} → ${item.to}${item.to !== rootId ? ' · 只读：此请求发给所属负责人' : ''}`),
+        h('div', { className: 'sa-row-meta', title: `${item.id} · ${item.from} → ${item.to}` },
+          `${caption(item.from)} → ${caption(item.to)}`, item.to !== rootId ? ' · 只读：此请求发给所属负责人'
+            : disabled ? ' · 团队暂停或禁用，暂不能答复' : !actionable(item) ? ' · 当前无法答复，请刷新核对岗位和调用状态' : ''),
         item.options?.length ? h('details', { className: 'sa-request-options' },
           h('summary', null, '查看可选决定'),
           h('pre', { className: 'sa-code' }, JSON.stringify(item.options, null, 2))) : null),
-      h('button', { type: 'button', className: 'sa-btn sa-btn-sm', disabled: busy || disabled || !canResolve(item, rootId, state.calls, state.sessions), onClick: () => resolve(item) }, '处理请求'))));
+      h('button', { type: 'button', className: 'sa-btn sa-btn-sm', disabled: busy || disabled || !actionable(item), onClick: () => resolve(item) }, '处理请求'))));
 }
 function HandoffSummary({ state }) {
   const deliveries = state.deliveries ?? [], supervision = state.supervision ?? [];
@@ -723,13 +731,54 @@ function HandoffSummary({ state }) {
     ...exceptional.map(item => h('div', { className: 'sa-row', key: item.id }, `${item.id} · ${saStatusLabel(item.status)} · ${item.objective ?? ''}`)),
     ...supervision.map((item, index) => h('div', { className: 'sa-row', key: item.callId ?? index }, `${item.callId ?? item.id ?? '调用'} · ${item.stall ? '已停滞' : '监测中'}${item.status ? ` · ${saStatusLabel(item.status)}` : ''}`)));
 }
-const WORKBENCH_STYLE = `.sa-request-options{margin-top:4px}.sa-request-options>summary{cursor:pointer;font-size:10.5px;color:#7b858f}.sa-workbench-toolbar{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}.sa-workbench-toolbar input,.sa-workbench-toolbar select{min-width:0;border:1px solid var(--sa-border);border-radius:6px;padding:6px;background:var(--sa-surface);color:var(--sa-text)}.sa-org-branch{border-left:2px solid var(--sa-border);padding-left:12px;margin:10px 0}.sa-org-branch summary{cursor:pointer;font-weight:600}.sa-org-retired-group{border:1px dashed var(--sa-border-strong);border-radius:8px;padding:6px 10px;margin:10px 0;background:var(--sa-surface-2)}.sa-org-retired-group>summary{cursor:pointer;font-weight:700;color:var(--sa-muted)}.sa-org-retired-group .sa-org-branch{margin-left:4px}.sa-members{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}.sa-member{cursor:pointer}.sa-member button{margin-top:6px}.sa-call-board{display:flex;overflow:auto;gap:10px}.sa-call-column{min-width:240px;flex:1;background:var(--sa-surface-2);padding:10px;border-radius:8px}.sa-call-column .sa-row{display:block}.sa-call-column .sa-card-right{margin-top:8px;flex-wrap:wrap}`;
+const WORKBENCH_STYLE = `
+.slot-module-dashboard .sa-shell{container-type:inline-size}
+.slot-module-dashboard :is(.sa-task-board,.sa-board,.sa-organization,.sa-tools,.sa-asset-workspace,.sa-request-row,.sa-call,.sa-fold){min-width:0;overflow-wrap:anywhere}
+.slot-module-dashboard .sa-task-lane[data-lane=cancelled]{grid-column:1/-1;min-height:0}
+.slot-module-dashboard .sa-task-lane[data-lane=cancelled]:has(.sa-lane-empty){display:none}
+.slot-module-dashboard :is(.sa-task-meta,.sa-call-meta,.sa-call-hint,.sa-member-meta,.sa-context,.sa-call-note,.sa-instance-note,.sa-lane-empty,.sa-task-id,.sa-call-id){font-size:12px;color:var(--sa-muted)}
+.slot-module-dashboard :is(.sa-task-title,.sa-call-title,.sa-task-lane-title,.sa-member-head strong){font-size:13px;line-height:1.5}
+.slot-module-dashboard .sa-task-note{font-size:12px}
+.slot-module-dashboard :is(.sa-call-advanced,.sa-instance-advanced,.sa-request-options)>summary{font-size:12px;color:var(--sa-muted);padding-block:4px}
+.slot-module-dashboard :is(.sa-call,.sa-task-card,.sa-instance,.sa-member,.sa-tools,.sa-asset-workspace,.sa-workbench-toolbar,.sa-request-row) .sa-btn{min-height:28px;font-size:12px;white-space:normal;line-height:1.4;max-width:100%}
+.slot-module-dashboard .sa-members{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,230px),1fr))}
+.slot-module-dashboard .sa-member{width:auto;min-width:0}
+.slot-module-dashboard .sa-member-head{flex-wrap:wrap}
+.slot-module-dashboard .sa-member-head strong{white-space:normal}
+.slot-module-dashboard .sa-member button+button{margin-left:6px}
+.slot-module-dashboard .sa-context{flex-wrap:wrap}
+.slot-module-dashboard .sa-workbench-toolbar{min-width:0;max-width:100%;align-items:center}
+.slot-module-dashboard .sa-workbench-toolbar input{flex:1 1 160px}
+.slot-module-dashboard .sa-workbench-toolbar :is(input,select){max-width:100%;min-height:32px;font-size:13px}
+.slot-module-dashboard .sa-workbench-toolbar [aria-pressed=true]{background:var(--sa-blue);color:var(--sa-surface)}
+.slot-module-dashboard .sa-request-row{display:flex;flex-direction:column;align-items:flex-start;gap:8px}
+.slot-module-dashboard .sa-request-row .sa-row-main{width:100%}
+.slot-module-dashboard :is(.sa-tools,.sa-asset-workspace,.sa-request-row) :is(.sa-code,.sa-row-main,.sa-card-right,.sa-pill,.sa-pager){max-width:100%;min-width:0;white-space:normal;flex-wrap:wrap}
+.slot-module-dashboard :is(.sa-tools,.sa-asset-workspace,.sa-request-row) .sa-code{white-space:pre-wrap}
+.slot-module-dashboard :is(.sa-asset-workspace,.sa-fold) .sa-row{flex-wrap:wrap}
+.slot-module-dashboard .sa-asset-workspace .sa-row-main{flex:1 1 165px}
+.slot-module-dashboard .sa-fold :is(.sa-card-head,.sa-card-right){flex-wrap:wrap;max-width:100%;min-width:0}
+.slot-module-dashboard .sa-board{grid-template-columns:repeat(auto-fit,minmax(min(100%,215px),1fr))}
+@container (max-width:920px){
+  .slot-module-dashboard .sa-grid{grid-template-columns:minmax(0,1fr)}
+  .slot-module-dashboard .sa-grid:has(.sa-request-row) aside{order:-1}
+}
+@container (max-width:620px){
+  .slot-module-dashboard .sa-task-board{grid-template-columns:minmax(0,1fr)}
+  .slot-module-dashboard :is(.sa-asset-workspace,.sa-tools,.sa-asset-workspace .sa-card,.sa-fold,.sa-grid .sa-card){padding-inline:8px}
+  .slot-module-dashboard .sa-org-branch{padding-left:5px}
+  .slot-module-dashboard .sa-org-branch .sa-org-branch .sa-org-branch{padding-left:0;border-left:0}
+  .slot-module-dashboard .sa-workbench-toolbar input[type=search]{flex-basis:100%}
+  .slot-module-dashboard .sa-fold>summary{flex-wrap:wrap}
+}
+.sa-request-options{margin-top:4px}.sa-request-options>summary{cursor:pointer;font-size:10.5px;color:#7b858f}.sa-workbench-toolbar{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}.sa-workbench-toolbar input,.sa-workbench-toolbar select{min-width:0;border:1px solid var(--sa-border);border-radius:6px;padding:6px;background:var(--sa-surface);color:var(--sa-text)}.sa-org-branch{border-left:2px solid var(--sa-border);padding-left:12px;margin:10px 0}.sa-org-branch summary{cursor:pointer;font-weight:600}.sa-org-retired-group{border:1px dashed var(--sa-border-strong);border-radius:8px;padding:6px 10px;margin:10px 0;background:var(--sa-surface-2)}.sa-org-retired-group>summary{cursor:pointer;font-weight:700;color:var(--sa-muted)}.sa-org-retired-group .sa-org-branch{margin-left:4px}.sa-members{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}.sa-member{cursor:pointer}.sa-member button{margin-top:6px}.sa-call-board{display:flex;overflow:auto;gap:10px}.sa-call-column{min-width:240px;flex:1;background:var(--sa-surface-2);padding:10px;border-radius:8px}.sa-call-column .sa-row{display:block}.sa-call-column .sa-card-right{margin-top:8px;flex-wrap:wrap}`;
 
 
 const dependencyKinds = ['modules', 'skills', 'documents', 'tools'];
 const dependencyText = value => typeof value === 'string' ? value : value == null ? '' : JSON.stringify(value);
 const dependencyStatusLabels = { resolved: '已解析', error: '解析失败' };
-const dependencyRelationLabels = { extends: '继承', module: '子模块引用', agent: '代理引用', skills: '技能引用', documents: '文档引用', tools: '工具包引用' };
+const dependencyRelationLabels = { extends: '继承', module: '子模块引用', agent: '代理引用', skills: '技能引用', documents: '文档引用', tools: '工具包引用', default: '端口默认值引用', binding: '子模块输入绑定' };
+const dependencyPositionLabel = relation => relation === 'module' || relation === 'binding' ? '子模块别名' : relation === 'tools' ? '工具别名' : '岗位';
 const dependencyIssueLabels = {
   'Exact dependency package was not found.': '未找到精确版本的依赖包。',
   'Exact dependency package failed integrity verification.': '精确版本的依赖包未通过完整性校验。',
@@ -740,6 +789,13 @@ const dependencyIssueLabels = {
   'An authored module dependency map is invalid.': '定义中的模块依赖映射无效。',
   'An authored position map is invalid.': '定义中的岗位映射无效。',
   'An authored position is invalid.': '定义中的岗位无效。',
+  'Dependency port type is unavailable.': '无法确定端口类型，请检查子模块的输入声明。',
+  'An authored port binding is invalid.': '端口绑定无效，请核对绑定值与端口类型。',
+  'Reference has no native catalog kind.': '资产目录不支持此引用类型，无法核实依赖。',
+  'An authored port map is invalid.': '定义中的端口映射无效。',
+  'An authored port is invalid.': '定义中的端口无效。',
+  'An authored interface is invalid.': '定义中的模块接口无效。',
+  'An authored binding map is invalid.': '定义中的子模块输入绑定映射无效。',
   'Dependency traversal was truncated by the node or depth limit.': '依赖遍历达到节点数量或深度上限，已截断。',
 };
 const dependencyLabel = (labels, value) => Object.hasOwn(labels, value) ? labels[value] : dependencyText(value);
@@ -818,7 +874,7 @@ function DependencyView({ rootId, request, kind, reference, onSelect, onError })
           h('span', null, ` · 键：${dependencyText(dependencyNode?.key)} · ${saAssetKindLabel(dependencyNode?.kind)} · ${dependencyText(dependencyNode?.ref?.id)}@${dependencyText(dependencyNode?.ref?.revision)} · ${dependencyText(dependencyNode?.ref?.hash)} · 状态：${dependencyLabel(dependencyStatusLabels, dependencyNode?.status) || '未知（未校验）'}`));
       })) : h('p', null, '未返回依赖节点。'),
       h('h4', null, '引用关系（来源 → 目标，不代表执行顺序）'),
-      dependencyData.edges.length ? h('ul', null, ...dependencyData.edges.map((dependencyEdge, dependencyIndex) => h('li', { key: dependencyIndex }, `${dependencyText(dependencyEdge?.from)} → ${dependencyText(dependencyEdge?.to)} · 关系：${dependencyLabel(dependencyRelationLabels, dependencyEdge?.relation)}${dependencyEdge?.position !== undefined ? ` · 岗位：${dependencyText(dependencyEdge.position)}` : ''}`))) : h('p', null, '未返回依赖关系。')) : null);
+      dependencyData.edges.length ? h('ul', null, ...dependencyData.edges.map((dependencyEdge, dependencyIndex) => h('li', { key: dependencyIndex }, `${dependencyText(dependencyEdge?.from)} → ${dependencyText(dependencyEdge?.to)} · 关系：${dependencyLabel(dependencyRelationLabels, dependencyEdge?.relation)}${dependencyEdge?.position !== undefined ? ` · ${dependencyPositionLabel(dependencyEdge.relation)}：${dependencyText(dependencyEdge.position)}` : ''}`))) : h('p', null, '未返回依赖关系。')) : null);
 }
 
 
@@ -890,10 +946,11 @@ function AssetWorkspace({ rootId, request, onError, toolsOnly = false }) {
     if (!preview || preview.rootId !== rootId || !preview.valid || !/^[a-f0-9]{64}$/.test(preview.contentHash ?? '')) throw new Error('请先打开通过校验的待批准草稿');
     const confirm = globalThis.window?.confirm ?? globalThis.confirm;
     if (typeof confirm !== 'function') throw new Error('发布需要可用的人工确认对话框');
+    if (preview.reviewHash && !confirm.call(globalThis.window ?? globalThis, `已核对以下 ${preview.risks.length} 项敏感变更，确认继续？\n${preview.risks.slice(0, 8).map(risk => risk.path).join('\n')}\n请核查原文、工具权限、审核规则和附件差异。`)) return;
     if (!confirm.call(globalThis.window ?? globalThis, `批准并发布${saAssetKindLabel(preview.kind)}「${preview.definition.id}」吗？\n草稿：${preview.draftId}\n精确内容哈希：${preview.contentHash}\n发布不会执行代码。`)) return;
     setBusy(true); setError('');
     try {
-      await request('/publish', { rootId, draftId: preview.draftId, expectedHash: preview.contentHash });
+      await request('/publish', { rootId, draftId: preview.draftId, expectedHash: preview.contentHash, reviewedRisks: preview.reviewHash });
       setPreview(null);
       await loadDrafts();
       await browse();
@@ -936,15 +993,17 @@ function AssetWorkspace({ rootId, request, onError, toolsOnly = false }) {
     toolsOnly ? null : h('p', { className: 'sa-muted' }, '草稿由 Coordinator/Supervisor 或程序产生；人类只批准/拒绝。这里不创建、不编辑、不执行资产。'),
     h('div', { className: 'sa-workbench-toolbar' },
       toolsOnly ? h('strong', null, '独立工具包') : h('select', { 'aria-label': '资产类型', value: kind, disabled: busy, onChange: event => browse(event.target.value, '') }, ...ASSET_KINDS.map(value => h('option', { key: value, value }, saAssetKindLabel(value)))),
-      h('input', { type: 'search', 'aria-label': '搜索资产', value: query, onChange: event => setQuery(event.target.value), placeholder: '按标题、id 或标签搜索' }),
-      assetButton('搜索', () => browse(), busy || !rootId)),
+      h('input', { type: 'search', 'aria-label': '搜索资产', value: query, disabled: busy, onChange: event => setQuery(event.target.value), placeholder: '按标题、id 或标签搜索',
+        onKeyDown: event => { if (event.key === 'Enter' && !event.nativeEvent?.isComposing && rootId && !busy) { event.preventDefault(); browse(); } } }),
+      assetButton('搜索', () => browse(), busy || !rootId),
+      query ? assetButton('清除搜索', () => browse(kind, ''), busy || !rootId) : null),
     error ? h('p', { className: 'sa-alert sa-alert-error', role: 'alert' }, error) : null,
     listing && listing.coverage?.complete !== true ? h('p', { className: 'sa-alert', role: 'status' }, '目录覆盖不完整，未列出的条目不一定不存在。') : null,
     ...(listing?.errors ?? []).map((item, index) => h('p', { key: index, className: 'sa-muted' }, item.message ?? assetStringify(item))),
     h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(min(100%, 310px),1fr))', gap: '14px', alignItems: 'start' } },
       h('section', { className: 'sa-card', 'aria-label': '资产目录' },
         h('h3', { className: 'sa-card-sub' }, `目录 · ${entries.length}`),
-        entries.length ? null : h('div', { className: 'sa-empty' }, '没有匹配的资产。'),
+        entries.length ? null : h('div', { className: 'sa-empty', role: 'status' }, busy ? '正在读取目录…' : error ? '目录未能加载，请重新搜索。' : '没有匹配的资产。'),
         ...entries.map(card => h('div', { className: 'sa-row', key: `${card.id}@${card.revision}:${card.hash}` },
           h('div', { className: 'sa-row-main' },
             h('div', { className: 'sa-row-title' }, card.title ?? card.id, card.scope === 'global' ? ' · 全局（只读）' : ' · 工作区'),
@@ -959,7 +1018,7 @@ function AssetWorkspace({ rootId, request, onError, toolsOnly = false }) {
             h('summary', null, '模块引用示例 · 锁定此版本'),
             h('p', { className: 'sa-muted' }, '将以下片段合并到模块定义；将 worker 替换为目标岗位，保持两处别名一致。仅引用已审查的可信程序。'),
             h('pre', { className: 'sa-code' }, assetStringify(packageToolExample(selected)))) : null,
-          detail?.scope === 'global' ? h('p', null, '全局资料库只读') : h('div', { className: 'sa-top-actions' }, assetButton('删除此版本（移入回收区）', quarantineSelected, busy || !detail))) : h('div', { className: 'sa-empty' }, '从左侧选择一个资产。'),
+          detail?.scope === 'global' ? h('p', null, '全局资料库只读') : h('div', { className: 'sa-top-actions' }, assetButton('删除此版本（移入回收区）', quarantineSelected, busy || !detail))) : h('div', { className: 'sa-empty' }, '在目录中选择「查看」以读取资产详情。'),
         page ? h('div', null, h('pre', { className: 'sa-code', style: { maxHeight: '40vh' } }, page.content),
           h('div', { className: 'sa-pager' }, assetButton('上一页', () => select(selected, Math.max(0, page.offset - 4000)), busy || page.offset === 0),
             h('span', { className: 'sa-muted' }, `${page.offset} / ${page.total} 字符`), assetButton('下一页', () => select(selected, page.nextOffset), busy || page.nextOffset === null))) : null,
@@ -978,7 +1037,10 @@ function AssetWorkspace({ rootId, request, onError, toolsOnly = false }) {
           h('div', { className: 'sa-card-sub' }, `${saAssetKindLabel(preview.kind)} · ${preview.definition?.id ?? ''}`),
           h('dl', { className: 'sa-kv' }, h('dt', null, '精确内容哈希'), h('dd', null, preview.contentHash)),
           h('p', { role: preview.valid ? 'status' : 'alert', className: preview.valid ? 'sa-muted' : 'sa-alert sa-alert-error' }, preview.valid ? '检查已通过，仍需人工明确批准。' : '草稿无效或存在未解析的契约，无法发布。'),
+          preview.base ? h('p', { className: 'sa-muted' }, `基础版本 ${preview.base.id}@${preview.base.revision} · ${preview.base.hash} · ${preview.baseFiles?.available ? '已验证附件清单' : '附件未核实'}`) : null,
+          preview.risks?.length ? h('div', { role: 'alert', className: 'sa-alert' }, '请核对敏感变更：', ...preview.risks.map(({ path, type, before, after }, i) => h('div', { key: i }, `${path} · ${{ 'text-rewritten': `原文改写（${before} → ${after} 字）`, 'authority-or-contract': '权限、审核或接口变更', 'removed-field': '字段删除', 'attachment-changed': '新增或替换附件' }[type] ?? type}`))) : null,
           h('div', { className: 'sa-card-sub' }, '定义差异'), h('pre', { className: 'sa-code' }, assetStringify(preview.diff)),
+          preview.base ? h('details', null, h('summary', null, `附件差异 · ${preview.fileDiff?.length ?? 0} 项`), h('pre', { className: 'sa-code' }, assetStringify(preview.fileDiff))) : null,
           h('div', { className: 'sa-card-sub' }, '文件 · 字节数与 SHA-256'), h('pre', { className: 'sa-code' }, assetStringify(preview.files)),
           h('div', { className: 'sa-card-sub' }, '检查结果'), h('pre', { className: 'sa-code' }, assetStringify(preview.checks)),
           h('div', { className: 'sa-card-sub' }, '错误与未解析引用'), h('pre', { className: 'sa-code' }, assetStringify({ errors: preview.errors, unresolvedReferences: preview.unresolvedReferences })),
@@ -1767,6 +1829,18 @@ const LANES = [
   { id: 'cancelled', title: '已中止 · 待归档', tone: 'gray', empty: '没有已中止的任务' },
 ];
 
+function PreviewPath({ path }) {
+  const [message, setMessage] = useState('');
+  const copy = async () => {
+    try { await navigator.clipboard.writeText(path); setMessage('已复制'); }
+    catch { setMessage('复制失败，请手动选择路径复制'); }
+  };
+  return h('div', { className: 'sa-task-actions', onClick: event => event.stopPropagation(), onKeyDown: event => event.stopPropagation() },
+    h('code', { style: { overflowWrap: 'anywhere', userSelect: 'text' } }, path),
+    h('button', { type: 'button', className: 'sa-btn sa-btn-sm', onClick: copy }, '复制预览路径'),
+    h('span', { role: 'status' }, message));
+}
+
 /** Task-first board. Calls remain internal evidence; only the task is confirmed. */
 function TaskBoard({ activeTasks, calls, instances, state, busy, archiveTask, openDossier, button }) {
   const renderTask = task => {
@@ -1775,6 +1849,18 @@ function TaskBoard({ activeTasks, calls, instances, state, busy, archiveTask, op
     const confirmable = taskConfirmable(task, state), archivable = taskArchivable(task, state);
     const blockers = taskConfirmBlockers(task, state), paused = taskPaused(task), cancelled = taskCancelled(task);
     const label = taskLabel(task, calls);
+    const taskIds = new Set(task.callIds ?? []);
+    const unresolved = state.paused && (state.deliveries ?? []).some(d => taskIds.has(d.callId) && ['sent', 'unconfirmed'].includes(d.state));
+    const retrying = !state.paused && (state.issues ?? []).some(i => i.kind === 'retry' && taskIds.has(i.callId));
+    const held = !cancelled && !paused && stats.running + stats.queued > 0 && state.paused;
+    let report, preview;
+    for (const call of calls) {
+      if (call.parentCallId || !taskIds.has(call.id) || !call.delivery) continue;
+      const candidate = call.delivery.preview;
+      if (candidate && (!preview || candidate.at >= preview.at)) preview = candidate;
+      if (call.status === 'succeeded' && (!report || (call.finishedAt ?? 0) >= (report.finishedAt ?? 0))) report = call;
+    }
+    const delivery = report?.delivery;
     const teams = (task.instanceIds ?? []).map(id => instances.find(instance => instance.id === id)?.alias ?? shortId(id)).filter(Boolean);
     const openTask = () => openDossier({ taskId: task.id });
     return h('article', {
@@ -1783,7 +1869,8 @@ function TaskBoard({ activeTasks, calls, instances, state, busy, archiveTask, op
       onKeyDown: event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); openTask(); } },
     },
       h('div', { className: 'sa-task-card-head' },
-        StatusPill({ tone: meta.tone, label: meta.label }),
+        StatusPill(held ? { tone: 'amber', label: unresolved ? '结果待核实' : '等待团队恢复' }
+          : retrying && !paused && !cancelled ? { tone: 'amber', label: '模型重试中' } : { tone: meta.tone, label: meta.label }),
         anomaly ? StatusPill({ tone: 'red', label: '内部异常' }) : null,
         task.provisional ? StatusPill({ tone: 'gray', label: '待派发' }) : null,
         h('span', { className: 'sa-task-id sa-mono', title: task.id }, shortId(task.id))),
@@ -1791,15 +1878,24 @@ function TaskBoard({ activeTasks, calls, instances, state, busy, archiveTask, op
       h('div', { className: 'sa-task-meta' },
         h('span', null, `${stats.total} 次内部调用`),
         stats.queued ? h('span', null, `${stats.queued} 排队`) : null,
-        stats.running ? h('span', null, `${stats.running} 进行中`) : null,
+        stats.running ? h('span', null, `${stats.running} 未结束`) : null,
         stats.succeeded ? h('span', null, `${stats.succeeded} 成功`) : null,
         stats.failed ? h('span', null, `${stats.failed} 异常`) : null,
         stats.awaiting ? h('span', null, `${stats.awaiting} 份输出待接受`) : null,
         teams.length ? h('span', null, `团队：${teams.join('、')}`) : null),
-      paused ? h('div', { className: 'sa-task-note' }, `已暂停：在途调用继续，${(task.heldCallIds ?? []).length} 个排队调用挂起。`) : null,
+      held ? h('div', { className: 'sa-task-note' }, unresolved ? '请先核对已有成果，再到顶部「待处理事项」决定下一步。' : '团队已暂停调度，请查看顶部待处理事项。') : null,
+      paused ? h('div', { className: 'sa-task-note' }, `已暂停：在途调用可能继续，${(task.heldCallIds ?? []).length} 个排队调用挂起。`) : null,
       cancelled ? h('div', { className: 'sa-task-note' }, '已中止：在途调用需要单独处理，收敛后可归档。') : null,
       phase === 'confirm' && !confirmable ? h('div', { className: 'sa-task-note' }, `等待内部收敛：${blockers.join('；') || '服务端仍有未落定记录，归档时会说明'}`) : null,
       anomaly ? h('div', { className: 'sa-task-note' }, '内部调用有失败或拒绝；确认前建议先查看任务详情。') : null,
+      preview ? h('div', { className: 'sa-preview', style: { marginTop: 6, overflowWrap: 'anywhere', fontSize: 12, lineHeight: 1.5 } },
+        h('strong', null, `阶段预览 ${preview.version}（非定稿）`), ` · ${preview.summary}`,
+        h(PreviewPath, { key: preview.path, path: preview.path }),
+        preview.verificationGap ? h('div', { className: 'sa-task-note' }, `预览核验说明：${preview.verificationGap}`) : null) : null,
+      delivery?.summary ? h('div', { className: 'sa-task-meta' }, `最近报告 · ${shortId(report.id)}：${delivery.summary}`) : null,
+      delivery?.artifacts?.length ? h('div', { className: 'sa-task-meta' }, `成果引用：${delivery.artifacts.join('、')}`) : null,
+      delivery?.verificationGap ? h('div', { className: 'sa-task-note' }, `核验说明：${delivery.verificationGap}`) : null,
+      delivery?.nextAction ? h('div', { className: 'sa-task-meta' }, `后续建议（非授权）：${delivery.nextAction}`) : null,
       h('div', { className: 'sa-task-actions', onClick: event => event.stopPropagation(), onKeyDown: event => event.stopPropagation() },
         confirmable ? button('确认完成', () => archiveTask(task.id), busy, 'primary')
           : phase === 'confirm' ? button('确认完成', () => archiveTask(task.id), true, 'sm')
@@ -1828,6 +1924,40 @@ function InstancePanel({ card, activeInstances, visibleSessions, instances, rend
 }
 
 
+function readerPhase(status, active, retryUsed) {
+  switch (status) {
+    case 'preparing': return active ? '等待自动派发' : '尚未派发';
+    case 'running': return active ? '阅读中' : '阅读未完成';
+    case 'reviewing': return active ? '派发前审签中' : '派发前审签未完成';
+    case 'pending': return active ? '待主管验收' : '尚未验收';
+    case 'accepted': return '已验收';
+    case 'rejected': return retryUsed ? '已驳回，重做次数已用尽' : '已驳回';
+    case 'blocked': return '受阻';
+    default: return '阶段未知';
+  }
+}
+
+function ParallelRead({ view, status, paused, workDisabled }) {
+  const active = view.active === true && status === 'running' && !paused && !workDisabled;
+  const accepted = view.branches.filter(branch => branch.status === 'accepted').length;
+  const retryUsed = view.branches.some(branch => branch.attempt === 2);
+  const label = active ? (view.ready ? '主管可汇总' : '暂不可汇总')
+    : status !== 'running' ? `父调用${saStatusLabel(status)}`
+      : paused ? '团队已暂停' : workDisabled ? '团队已禁用' : view.verifying ? '报告审签中' : '双读已停止';
+  const advice = view.branches.some(branch => branch.status === 'blocked') ? '主管需核查调用并报告阻塞原因，不可直接重做。'
+    : view.branches.some(branch => branch.status === 'rejected') ? '主管应停止汇总并报告驳回原因。'
+      : !retryUsed && view.branches.some(branch => branch.status === 'pending' && branch.canRetry)
+        ? '两位读者共享一次重做机会。主管可在验收时说明驳回原因，并要求该读者重做。' : null;
+  return h('section', { 'aria-label': '严格双读' },
+    h('div', { className: 'sa-call-decisions' },
+      h('strong', null, `严格双读 · 已验收 ${accepted}/2`),
+      StatusPill({ tone: !active ? 'gray' : view.ready ? 'green' : 'amber', label })),
+    h('div', { className: 'sa-call-note' }, '材料指纹（前12位）：', h('code', { className: 'sa-mono' }, view.materialHash.slice(0, 12))),
+    ...view.branches.map(branch => h('div', { className: 'sa-call-meta', key: branch.alias },
+      h('strong', null, branch.alias), h('span', null, `${branch.attempt} 轮`), h('span', null, readerPhase(branch.status, active, retryUsed)))),
+    active && advice ? h('div', { className: 'sa-call-note' }, advice) : null);
+}
+
 /** Internal call detail board. Every call-level control is an explicit override. */
 function CallPanel({ card, calls, filteredCalls, instances, rootId, busy, workDisabled, newWorkDisabled, paused,
   query, callStatus, callMode, setQuery, setCallStatus, setCallMode,
@@ -1838,7 +1968,7 @@ function CallPanel({ card, calls, filteredCalls, instances, rootId, busy, workDi
     const terminal = CALL_TERMINAL.has(item.status);
     const accepting = item.status === 'succeeded' && item.acceptance === 'pending';
     const canInspectContinue = owned(item, rootId) && terminal;
-    const hint = accepting ? null
+    const hint = paused && !terminal ? '团队暂停调度。请先查看顶部待处理事项，避免重复派发。' : accepting ? null
       : {
         queued: '排队中，等待当前调用完成；可新建项目组并行',
         working: '团队推进中，无需操作',
@@ -1873,7 +2003,9 @@ function CallPanel({ card, calls, filteredCalls, instances, rootId, busy, workDi
         item.status === 'queued' && item.queuePosition ? h('span', { className: 'sa-call-queue' }, `队列第 ${item.queuePosition} 位`) : null,
         h('span', null, `输出：${saStatusLabel(item.acceptance)}`),
         owned(item, rootId) ? null : h('span', null, '只读')),
-      h('div', { className: 'sa-call-decisions' }, hint ? h('span', { className: 'sa-call-hint' }, hint) : null),
+      item.parallelRead ? h(ParallelRead, { view: item.parallelRead, status: item.status, paused, workDisabled }) : null,
+      item.parallelRead && !paused && phaseKey === 'working' ? null :
+        h('div', { className: 'sa-call-decisions' }, hint ? h('span', { className: 'sa-call-hint' }, hint) : null),
       h('div', { className: 'sa-call-links' },
         button('查看输出与证据', () => read('call', { callId: item.id }), busy, 'sm'),
         button('任务档案', () => openDossier({ callId: item.id }), busy, 'sm')),
@@ -1888,7 +2020,7 @@ function CallPanel({ card, calls, filteredCalls, instances, rootId, busy, workDi
       onQuery: setQuery, onStatus: setCallStatus, onMode: setCallMode }),
     children: h('div', null,
       calls.length ? Legend() : null,
-      calls.length ? (callMode === 'list'
+      calls.length && !filteredCalls.length ? h('p', { role: 'status', className: 'sa-empty' }, '没有匹配的调用，请清除筛选或调整搜索条件。') : calls.length ? (callMode === 'list'
         ? CallCollection({ calls: filteredCalls, mode: 'list', renderCall })
         : CallBoard({ calls: filteredCalls, renderCall }))
         : h('div', { className: 'sa-empty' }, '还没有调用。Coordinator 派发调用后，这里显示内部调用明细。')) });
@@ -1920,13 +2052,39 @@ let clientContext;
 
 const request = createRequest(fetch);
 
+// Never put a provider's account tuple or raw Host diagnostic in a UI message.
+function workbenchMessage(message) {
+  if (/pool .*exhausted|codex\/\[|codex API request failed|model request failed|user-[A-Za-z0-9]{12,}/i.test(message)) return '模型请求失败，请检查模型配置和服务可用性。';
+  if (/Agent Host error:|authorization:\s*bearer|api[_-]?key\s*[:=]/i.test(message)) return '宿主请求失败，已隐藏连接信息。';
+  return message;
+}
+function workbenchTitle(value) {
+  const text = workbenchMessage(String(value ?? '')).replace(/\s+/g, ' ').trim();
+  const first = text.split(/[。；;：:]/, 1)[0] || text;
+  return first.length > 32 ? `${first.slice(0, 31)}…` : first;
+}
+function pendingResultCount(snapshot) {
+  return (snapshot.deliveries ?? []).filter(d => ['sent', 'unconfirmed'].includes(d.state)).length;
+}
+function stepRetryBlocker(snapshot, issue, call, uncertainCount) {
+  if (!snapshot.enabled || snapshot.userPaused) return '团队已禁用或手动暂停。';
+  if (!call || !owned(call, snapshot.rootId) || !['paused', 'running'].includes(call.status)) return '原工作不属于当前团队或已不再活动。';
+  if (uncertainCount !== 1 || !Array.isArray(issue.deliveryIds) || issue.deliveryIds.length !== 1) return '需要先核实记录，团队仅剩一项未确认执行时才可重试。';
+  const d = snapshot.deliveries.find(item => item.id === issue.deliveryIds[0]);
+  if (!d?.id || d.callId !== call.id) return '未确认的执行与当前工作不直接对应。';
+  if (d.state !== 'unconfirmed') return '尚未确认原执行已停止。';
+  if (d.purpose !== 'execute') return '只支持重试执行岗位的工作，不支持查询或审阅。';
+  if (snapshot.deliveries.some(item => item.state === 'queued') || snapshot.requests?.some(r => r.status === 'open' && r.assignment?.callId === call.id)) return '还有待发送的分派或待答复的请求。';
+  return '';
+}
+
 const button = (text, onClick, disabled = false, tone = '') => h('button', { type: 'button', className: ['sa-btn', ...tone.split(' ').filter(Boolean).map(name => `sa-btn-${name}`)].join(' '), onClick, disabled }, text);
 const json = value => h('pre', { className: 'sa-code' }, JSON.stringify(value, null, 2));
 const stat = (label, value, sub, tone) => Stat({ label, value, sub, tone });
 const card = ({ title, sub, right, id, icon = 'doc', accent, children }) => h('article', { className: 'sa-card', ...(id ? { 'aria-label': id } : {}) },
   CardHead({ icon, title, sub, right, accent }),
   children);
-const row = (title, meta, actions) => h('div', { className: 'sa-row' },
+const row = (title, meta, actions, key) => h('div', { className: 'sa-row', key },
   h('div', { className: 'sa-row-main' }, h('div', { className: 'sa-row-title' }, title), meta ? h('div', { className: 'sa-row-meta' }, meta) : null),
   actions);
 
@@ -1951,7 +2109,7 @@ function ModuleView({ sessionId, session, ctx }) {
   const current = () => scope.rootId === rootId && scope.generation === generation && !scope.disposed;
   const guarded = setter => value => { if (current()) setter(value); };
   const setState = value => { if (current()) { scope.changed = false; updateState(value); } };
-  const setError = guarded(updateError), setDetail = guarded(updateDetail), setPageRequest = guarded(updatePageRequest), setBusy = guarded(updateBusy);
+  const setError = message => guarded(updateError)(workbenchMessage(message)), setDetail = guarded(updateDetail), setPageRequest = guarded(updatePageRequest), setBusy = guarded(updateBusy);
   const setShowTaskHistory = guarded(updateShowTaskHistory), setNotice = guarded(updateNotice), setRecoveryFacts = guarded(updateRecoveryFacts);
   const state = scope.changed ? null : storedState, error = scope.changed ? '' : storedError;
   const scopedRequest = createScopedRequest(current, fetch);
@@ -2022,7 +2180,32 @@ function ModuleView({ sessionId, session, ctx }) {
   const archiveTask = taskId => run(() => archiveTaskNow(taskId));
   const inspectRecovery = () => run(async () => {
     const result = await scopedRequest('/action', { rootId, name: 'inspect_recovery', args: {} });
-    setRecoveryFacts(result.result ?? { ok: true });
+    const facts = result.result ?? { ok: true };
+    setRecoveryFacts(JSON.parse(JSON.stringify(facts, (key, value) => typeof value === 'string' ? workbenchMessage(value) : value)));
+  });
+  const retryStep = deliveryId => run(async () => {
+    const confirm = globalThis.window?.confirm ?? globalThis.confirm;
+    if (typeof confirm !== 'function') throw new Error('无法打开确认对话框，未发起重试。');
+    const args = { rootId, deliveryId };
+    const preview = await scopedRequest('/retry-preview', args);
+    if (!current()) return;
+    if (typeof preview?.token !== 'string' || !preview.token.trim() || typeof preview.label !== 'string' || !preview.label.trim() ||
+        !Number.isSafeInteger(preview.queuedCount) || preview.queuedCount < 0) throw new Error('重试预览信息不完整，请刷新后重新检查。');
+    const question = [`重试本步骤「${workbenchMessage(preview.label).replace(/\s+/g, ' ').slice(0, 120)}」？`,
+      '请先核实旧执行已结束、故障已排除，并检查已有文件和外部任务。',
+      '原结果尚未确认，重试可能重复写入文件、提交外部任务或产生费用。不会回滚之前的操作。',
+      `将优先重试当前步骤，后续排队工作不会抢先执行（当前排队 ${preview.queuedCount} 项）。`,
+      '确认已核实并接受重复执行的风险？'].join('\n\n');
+    if (confirm.call(globalThis.window ?? globalThis, question) !== true || !current()) return;
+    setRecoveryFacts(null);
+    let result;
+    try { result = await scopedRequest('/retry-confirm', { ...args, token: preview.token }); }
+    catch (err) {
+      setError(`未确认重试结果：${workbenchMessage(err.message)}。请先刷新核对，不要重复提交。`);
+      return;
+    }
+    setNotice(workbenchMessage(result?.summary || '已提交重试请求，请查看工作进度。'));
+    await refresh();
   });
   const recover = (decision, targetId) => {
     const reason = globalThis.prompt?.('请输入恢复决定的理由（将写入记录）');
@@ -2034,8 +2217,28 @@ function ModuleView({ sessionId, session, ctx }) {
         ? '将此待处理投递标为结果未知并放弃吗？系统不会重放，也不会回滚外部影响。'
         : '将此调用及其仍在活动的后代调用标为结果不确定并放弃吗？系统不会回滚外部影响。';
     if (typeof confirm !== 'function') return run(async () => { throw new Error('恢复操作需要可用的人工确认对话框'); });
-    if (!confirm.call(globalThis.window ?? globalThis, text)) return;
-    return action('recover_root', { decision, reason, ...(decision === 'abandon-call' ? { confirmUserDecision: true } : {}), ...(targetId ? (decision === 'abandon-delivery' ? { deliveryId: targetId } : { callId: targetId }) : {}) });
+    if (decision === 'resume-queued') {
+      if (confirm.call(globalThis.window ?? globalThis, text)) return run(async () => {
+        const { result } = await scopedRequest('/action', { rootId, name: 'recover_root', args: { decision, reason } });
+        setRecoveryFacts(null);
+        await refresh();
+        setNotice(result?.verification?.summary ?? '已请求恢复，请核对最新工作状态。');
+      });
+      return;
+    }
+    return run(async () => {
+      const args = { rootId, decision, reason, ...(decision === 'abandon-delivery' ? { deliveryId: targetId } : { callId: targetId }) };
+      const preview = await scopedRequest('/recovery-preview', args);
+      const impact = [text, `目标：${preview.label}（${targetId}）`,
+        `影响范围：${preview.callIds.length} 个调用、${preview.deliveryIds.length} 条投递、${preview.taskIds.length} 个关联任务。`,
+        `调用：${preview.callIds.join('、') || '无'}`,
+        `投递：${preview.deliveryIds.join('、') || '无'}`, `关联任务：${preview.taskIds.join('、') || '无'}`,
+        '其余安全排队工作可能恢复。确认仅在当前状态下有效（两分钟）。'];
+      if (!current() || !confirm.call(globalThis.window ?? globalThis, impact.join('\n'))) return;
+      const result = await scopedRequest('/recovery-confirm', { ...args, token: preview.token });
+      setRecoveryFacts(null); setDetail(result); setPageRequest(null); await refresh();
+      setNotice(result.verification?.summary ?? '处置已提交，请核对最新工作状态。');
+    });
   };
   const inspectAndContinue = item => {
     const candidates = (state?.instances ?? []).filter(instance => owned(instance, rootId) && instance.status === 'idle');
@@ -2100,7 +2303,7 @@ function ModuleView({ sessionId, session, ctx }) {
         h('span', { className: 'sa-instance-name', title: instance.alias || instance.id }, instance.alias || instance.id),
         StatusPill({ tone: instanceTone(instance.status), label: saInstanceStatusLabel(instance.status) }),
         queuedIds.length ? StatusPill({ tone: 'violet', label: `排队 ${queuedIds.length}` }) : null,
-        instance.contextPressure?.over ? StatusPill({ tone: 'amber', label: '上下文压力' }) : null,
+        instance.contextPressure?.over ? StatusPill({ tone: 'amber', label: ['事件量提醒', ...new Set((instance.contextPressure.sessions ?? []).map(s => s.role).filter(Boolean))].join(' · ') }) : null,
         h('span', { className: 'sa-instance-id sa-mono', title: instance.id }, shortId(instance.id))),
       h('div', { className: 'sa-instance-meta' },
         h('span', null, `${(instance.activeCallIds ?? []).length} 个活动调用${queuedIds.length ? ` · ${queuedIds.length} 个排队` : ''}`),
@@ -2108,7 +2311,14 @@ function ModuleView({ sessionId, session, ctx }) {
         h('span', null, `${members.length} 名成员${busyMembers ? ` · ${busyMembers} 执行中` : ''}`),
         retiredGroup ? h('span', null, '所属组已退役') : null,
         owned(instance, rootId) ? null : h('span', null, '只读：归其他会话管理'),
-        instance.contextPressure?.over ? h('span', null, `上下文事件 ${instance.contextPressure.events}/${instance.contextPressure.limit}，建议退役并重建`) : null),
+        instance.contextPressure?.over ? h('span', null, `事件数 ${instance.contextPressure.events}/${instance.contextPressure.limit}（非 Token 上限）`) : null),
+      members.length ? h('div', { className: 'sa-instance-meta' },
+        h('span', null, '角色上下文'), ...members.map(member => {
+          const usage = member.contextUsage;
+          const label = member.displayName || member.position || member.role;
+          return h('span', { key: member.id, title: usage ? `${usage.usedTokens} / ${usage.contextWindow} Tokens` : 'Host 未提供有效的上下文窗口数据' },
+            `${label} ${usage ? `${usage.percent}%` : '未知'}`);
+        })) : null,
       h('div', { className: 'sa-instance-meta sa-instance-taskmap' },
         h('span', { className: 'sa-instance-group' }, groupText),
         h('span', { className: 'sa-instance-tasks', title: orderedInstanceTasks.map((task, index) => `${taskLabels[index]} · ${task.id}`).join('\n') }, `任务：${taskText}`),
@@ -2165,15 +2375,22 @@ function ModuleView({ sessionId, session, ctx }) {
 
   if (state?.recovery) {
     const snapshot = state.recovery;
-    const role = snapshot.role === 'Supervisor' ? '主管（Supervisor）' : snapshot.role;
+    const role = snapshot.sessions.find(s => s.id === snapshot.sessionId)?.displayName || (snapshot.role === 'Supervisor' ? '主管（Supervisor）' : snapshot.role);
     return h('section', { className: 'slot-module-dashboard' },
       h('style', null, DASHBOARD_STYLE + WORKBENCH_STYLE + OVERVIEW_STYLE),
       h('div', { className: 'sa-shell', style: { overflowWrap: 'anywhere' } },
         h('header', { className: 'sa-top' }, h('strong', null, 'Slot Agents · 只读记录'),
-          button(busy ? '正在恢复…' : '重试恢复', () => run(refresh), busy, 'primary')),
+          button(busy ? '正在恢复…' : '重试恢复', () => run(async () => {
+            const next = await getLoader().load();
+            if (!next) return;
+            const result = next.recovery ? next.recovery.sessionId === snapshot.sessionId ? '同一岗位仍被占用，未能恢复。' : '当前阻塞岗位已变化，请核对下方提示。' : '已进入工作台，请检查待处理事项。';
+            setNotice(`${new Date().toLocaleTimeString()} · ${result}`);
+          }), busy, 'primary')),
+        notice ? h('p', { role: 'status' }, notice) : null,
         h('div', { className: 'sa-alert sa-alert-error', role: 'alert' },
           `${role} 会话已被占用：${snapshot.sessionId}。团队尚未恢复。请等待该会话释放，或退出 DSH 后先打开根会话，再重试。`, error && ` ${error}`),
         h('p', { className: 'sa-muted' }, '以下为上次保存的记录，不代表实时状态。', snapshot.updatedAt ? new Date(snapshot.updatedAt).toLocaleString() : ''),
+        snapshot.pending != null ? h('p', null, `该岗位有 ${snapshot.pending} 项待处理投递。团队共 ${snapshot.uncertain} 项已发送但未确认、${snapshot.queued} 项排队。重试不会强制释放会话。`) : null,
         card({ icon: 'network', title: `任务（${snapshot.tasks.length}）`, children: h('ul', null, snapshot.tasks.map(t => h('li', { key: t.id }, `${t.id} · ${t.state}`))) }),
         card({ icon: 'network', title: `角色（${snapshot.sessions.length}）`, children: h('ul', null, snapshot.sessions.map(s => h('li', { key: s.id }, `${s.displayName || s.role} · ${s.id}${s.id === snapshot.sessionId ? '（占用）' : ''}`))) })));
   }
@@ -2197,15 +2414,20 @@ function ModuleView({ sessionId, session, ctx }) {
   const idleInstances = activeInstances.filter(item => item.status === 'idle').length;
   const busyInstances = activeInstances.filter(item => item.status === 'busy').length;
   const filteredCalls = filterCalls(calls, query, callStatus);
+  const issues = state.issues ?? [];
+  const uncertainCount = pendingResultCount(state);
+  const queuedCount = calls.filter(c => c.status === 'queued').length;
+  const resource = issues.find(issue => issue.kind === 'resource');
+  const workItems = issues.filter(issue => issue !== resource);
   const heroTitle = !state.enabled ? '模块团队已禁用'
-    : paused ? '团队已暂停，等待显式恢复'
+    : paused ? '团队已暂停'
       : userPaused ? '你已暂停团队'
         : confirmableTasks.length ? `有 ${confirmableTasks.length} 个任务等待你确认`
         : openRequests.length ? `有 ${openRequests.length} 个请求等待你决定`
           : anomalousTasks.length ? '有任务内部异常，建议查看档案'
             : '团队处理中，暂无需操作';
   const statusLine = !state.enabled ? '当前根会话已禁用，不再接收新的派发；已有记录仍可只读查看。'
-    : paused ? `${saPauseReasonLabel(state.pauseReason) || '根会话已暂停'}。恢复前不会继续调度；已发送或未确认的工作不会重放。`
+    : paused ? `请查看下方待处理事项。${queuedCount} 项工作排队，恢复前不会继续派发。`
       : userPaused ? '你已暂停团队。暂停期间不派发新用户任务、新调用或新查询；在途调用会自然结束。'
         : `运行中 · ${activeTasks.length} 个活动任务 · ${confirmableTasks.length} 个待确认 · ${activeInstances.length} 个活动实例${openRequests.length ? ` · ${openRequests.length} 个请求待处理` : ''}`;
   const globalPill = StatusPill({
@@ -2225,32 +2447,62 @@ function ModuleView({ sessionId, session, ctx }) {
         h('span', { className: 'sa-meta-chip' }, paused ? '人工决定后才能继续' : autoRefresh ? '自动刷新：开' : '自动刷新：关'))),
     paused ? h('div', { className: 'sa-hero-actions' },
       button('查看恢复依据', inspectRecovery, busy),
-      button('仅恢复从未发送的工作', () => recover('resume-queued'), busy, 'warn'))
+      button('重新检查工作状态', () => run(async () => {
+        setRecoveryFacts(null);
+        const latest = await getLoader().load();
+        if (!latest || !current()) return;
+        const result = latest.recovery ? '团队尚未恢复，无法核实当前执行数量。' : `${latest.paused ? '团队仍暂停' : '故障暂停已解除'}，仍有 ${pendingResultCount(latest)} 项执行待核实。`;
+        setNotice(`${new Date().toLocaleTimeString()} · 已检查工作记录。${result}本次检查不测试模型服务。`);
+      }), busy))
       : userPaused && state.enabled ? h('div', { className: 'sa-hero-actions' },
         button('恢复团队', toggleUserPause, busy, 'primary'))
         : state.enabled ? h('div', { className: 'sa-hero-actions' },
           button('暂停', toggleUserPause, busy, 'warn')) : null,
     h('div', { className: 'sa-hero-stats' },
-      stat('活动任务', activeTasks.length, `${Math.max(0, activeTasks.length - confirmableTasks.length)} 处理中 · ${confirmableTasks.length} 待确认`, activeTasks.length ? 'blue' : undefined),
+      stat('活动任务', activeTasks.length, `${Math.max(0, activeTasks.length - confirmableTasks.length)} ${paused ? '待处理' : '处理中'} · ${confirmableTasks.length} 待确认`, activeTasks.length ? 'blue' : undefined),
       stat('待你确认', confirmableTasks.length, confirmableTasks.length ? '含输出接受与归档' : '无', confirmableTasks.length ? 'amber' : undefined),
       stat('团队实例', activeInstances.length, `${idleInstances} 空闲 · ${busyInstances} 占用中`, 'violet'),
       stat('待处理请求', openRequests.length, openRequests.length ? '需要你决定' : '无', openRequests.length ? 'violet' : undefined),
-      stat('任务异常', anomalousTasks.length, anomalousTasks.length ? '内部调用失败 / 拒绝' : '无', anomalousTasks.length ? 'red' : undefined)));
+      paused ? stat('执行待核实', uncertainCount, `${anomalousTasks.length} 项任务失败或被拒绝`, 'amber')
+        : stat('任务异常', anomalousTasks.length, anomalousTasks.length ? '内部调用失败 / 拒绝' : '无', anomalousTasks.length ? 'red' : undefined)));
 
-  const pausedBlock = paused ? h('div', { className: 'sa-alert', role: 'alert' },
+  const issuePanel = issues.length || paused ? card({ title: '待处理事项', icon: 'inbox',
+    sub: resource ? '模型请求失败。请先检查模型配置和服务可用性，再核对原执行结果。' : paused ? '请核对已有成果。刷新仅检查工作记录，不会重试模型请求。' : '按责任方查看下一步；刷新可重新检查工作状态。',
+    children: workItems.map(issue => {
+      const call = calls.find(c => c.id === issue.callId);
+      const group = call && instances.find(i => i.id === call.instanceId);
+      const affected = state.deliveries?.filter(d => issue.deliveryIds?.includes(d.id) || d.id === issue.deliveryId) ?? [];
+      const roles = [...new Set(affected.map(d => {
+        const seat = state.sessions?.find(s => s.id === d.sessionId);
+        return seat?.displayName || (seat?.position === 'technical_artist' ? '技术美术师' : seat?.role ? saRoleLabel(seat.role) : seat?.position);
+      }).filter(Boolean))];
+      const title = [issue.owner, issue.title, ...roles, workbenchTitle(call?.objective || group?.alias)].filter(Boolean).join(' · ');
+      const candidate = paused && issue.decision === 'abandon-call';
+      const blocker = candidate ? stepRetryBlocker(state, issue, call, uncertainCount) : '';
+      const retry = candidate && !blocker && issue.deliveryIds[0];
+      const next = retry ? '先查看工作记录，确认旧执行已结束。重试会保留当前步骤；结束则放弃该工作及未完成的子工作，队列可能继续。'
+        : blocker ? `暂不能重试：${blocker}${issue.next ?? ''}` : issue.next;
+      return row(title, next, h('div', { className: 'sa-card-right', style: { flexWrap: 'wrap', maxWidth: '100%' } },
+        retry ? button('检查并重试本步骤', () => retryStep(retry), busy, 'sm primary') : null,
+        call ? button('查看工作记录', () => openDossier({ callId: call.id }), busy, 'sm') : null,
+        issue.kind === 'paused' && call?.status === 'paused' && owned(call, rootId) ? button('继续这项工作', () => action('resume_call', { callId: call.id }), busy || newWorkDisabled, 'sm') : null,
+        issue.kind === 'request' ? button('查看请求', () => setWorkspaceTab('runtime'), busy, 'sm') : null,
+        paused && issue.decision === 'resume-queued' ? button('仅恢复从未发送的工作', () => recover('resume-queued'), busy, 'primary') : null,
+        paused && issue.decision === 'abandon-call' && call && owned(call, rootId) ? button('预览并结束这项工作', () => recover('abandon-call', call.id), busy, 'sm warn') : null,
+        paused && issue.decision === 'abandon-delivery' && issue.deliveryId ? button('预览并结束追踪', () => recover('abandon-delivery', issue.deliveryId), busy, 'sm warn') : null),
+        `${issue.kind}:${issue.callId ?? issue.deliveryId ?? 'team'}`);
+    }) }) : null;
+  const pausedBlock = paused ? h('div', { className: 'sa-muted' },
     h('div', null,
-      h('strong', null, '已暂停 · 需要手动恢复'),
-      h('div', null, state.pauseReason ? saPauseReasonLabel(state.pauseReason) : '根会话因存在未经确认的生命周期记录而暂停。'),
-      h('div', { className: 'sa-muted' }, `在途角色 ${visibleSessions.filter(member => member.busy === true).length} 个 · 活动调用 ${summary.active.length} 个。`),
-      h('div', { className: 'sa-muted' }, '故障暂停没有一键恢复。先查看恢复依据，再选择安全恢复或放弃不确定工作；已发送或未确认的工作不会重放，系统不会回滚外部影响。'),
       recoveryFacts ? h('div', { className: 'sa-section-gap', 'aria-label': '恢复依据' },
         h('div', { className: 'sa-card-sub' }, '恢复依据 · 只读事实，不代表已恢复'),
         json(recoveryFacts)) : null,
-      (state.deliveries ?? []).length ? h('div', { className: 'sa-section-gap' },
-        h('div', { className: 'sa-card-sub' }, '待处理投递'),
+      (state.deliveries ?? []).length ? h('details', { className: 'sa-section-gap' },
+        h('summary', null, '技术详情'),
+        h('div', { className: 'sa-card-sub' }, `在途角色 ${visibleSessions.filter(member => member.busy === true).length} 个 · 活动调用 ${summary.active.length} 个 · 待处理投递`),
         ...(state.deliveries ?? []).map(delivery => row(`${saDeliveryPurposeLabel(delivery.purpose)} · ${saStatusLabel(delivery.state)}`,
           `${delivery.id}${delivery.queryId ? ` · 查询 ${delivery.queryId}` : ''}${delivery.callId ? ` · 调用 ${delivery.callId}` : ''}`,
-          h('div', { className: 'sa-card-right' }, button('放弃投递', () => recover('abandon-delivery', delivery.id), busy || delivery.canAbandon === false || !delivery.id, 'sm warn'))))) : null)) : null;
+          null))) : null)) : null;
 
   const stalledBlock = stalled ? h('div', { className: 'sa-alert sa-alert-error', role: 'alert' }, '部分调用已有一段时间未观察到宿主活动。此警告仅供参考，不会取消工作。') : null;
 
@@ -2382,6 +2634,16 @@ function ModuleView({ sessionId, session, ctx }) {
       notice ? h('div', { className: 'sa-muted', role: 'status' }, notice) : null,
       h('div', null,
         hero,
+        ...(state.deferredWorkers ?? []).map(id => {
+          const s = state.sessions.find(item => item.id === id);
+          return h('div', { key: id, className: 'sa-alert' }, row(`${s?.displayName || s?.position || id} · 暂未连接`,
+            '恢复时会话被占用，未发现该岗位有待处理分派。可先核对其他工作；需要此岗位时请在释放后重新连接。',
+            button('重新连接岗位', () => run(async () => {
+              await scopedRequest('/reconnect-worker', { rootId, sessionId: id });
+              await refresh(); setNotice('岗位已连接，未重放原任务。');
+            }), busy)));
+        }),
+        issuePanel,
         pausedBlock,
         stalledBlock,
         tabs,
