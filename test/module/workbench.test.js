@@ -4,6 +4,7 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { owned, canPause, canResume, canRetry, canResolve, instanceForest, contextLabel, filterCalls, createStateLoader, callPhase, callPhaseMeta, callLane, groupCallsByLane, operationalSummary, instanceTone, sessionStateTone, CALL_LANES, taskCalls, taskPhase, taskHasAnomaly, taskSummary, taskConfirmBlockers, taskConfirmable, taskArchivable, taskPaused, taskCancelled, taskLabel, TASK_PHASES } from '../../src/dashboard/workbench-model.js';
 import { OrganizationTree, RequestInbox, HandoffSummary, CallCollection, CallToolbar, MemberCards, memberDisplayName } from '../../src/dashboard/workbench.js';
+import { taskWorkspace, searchTaskHistory } from '../../src/dashboard/workbench-model.js';
 
 test('management policy requires explicit owner and exact supported transitions', () => {
   for (const status of ['validating', 'running', 'waiting-request', 'paused', 'cancel-requested', 'succeeded', 'failed']) {
@@ -120,6 +121,14 @@ test('requests and handoff supervision remain visible without a root pause', () 
   assert.match(html, /&lt;unsafe&gt;/); assert.match(html, /disabled=""/); assert.match(html, /只读/);
   const summary = renderToStaticMarkup(React.createElement(HandoffSummary, { state }));
   assert.match(summary, /待交接 1/); assert.match(summary, /异常 1/); assert.match(summary, /停滞 1/);
+  assert.match(summary, /疑似停滞，待复核/);
+  state.calls[0].status = 'paused';
+  assert.match(renderToStaticMarkup(React.createElement(HandoffSummary, { state })), /疑似停滞 0.*c · 已暂停/);
+  state.requests[0].planRevision = { taskId: 'prior-work', atRevision: 3 };
+  state.requests[0].assignment = { callId: 'call-abc' };
+  const approval = renderToStaticMarkup(React.createElement(RequestInbox, { state, rootId: 'root', resolve() {} }));
+  assert.match(approval, /申请追加一次计划修订/);
+  assert.match(approval, /call-abc.*prior-work.*已用 3 次.*approve.*reject 将取消该调用/);
 });
 
 test('state loader deduplicates reads and rejects superseded/unmounted commits', async () => {
@@ -176,10 +185,22 @@ test('operational summary separates running, human acceptance, requests and anom
   assert.equal(summary.exceptional.length, 2);
   assert.equal(summary.requests.length, 1);
   assert.equal(summary.stalled, 1);
-  assert.equal(summary.pressured, 1);
-  assert.equal(summary.anomalies, 4);
+  assert.equal(summary.anomalies, 3, 'legacy event counts must not inflate faults');
   assert.equal(instanceTone('busy'), 'blue'); assert.equal(instanceTone('idle'), 'green');
   assert.equal(instanceTone('creating'), 'violet'); assert.equal(instanceTone('retired'), 'gray');
+});
+
+test('member cards explain repeated errors without declaring the task stalled', () => {
+  const sessions = [1, 2].map(period => ({ id: String(period), role: 'Agent', sessionState: 'working',
+    repeatedFailure: { tool: 'read', period, repeats: 3 } }));
+  const html = renderToStaticMarkup(React.createElement(MemberCards, { sessions }));
+  assert.match(html, /read 同参数、同一错误连续出现至少 3 次/);
+  assert.match(html, /2 步失败序列已重复至少 3 次/);
+  assert.match(html, /仅提醒，未暂停/);
+  assert.doesNotMatch(html, /已停滞|死循环/);
+  const tree = renderToStaticMarkup(React.createElement(OrganizationTree, { instances: [{ id: 'team' }],
+    sessions: sessions.map(s => ({ ...s, instanceId: 'team' })), renderInstance: () => null }));
+  assert.match(tree, /<summary>team.*工具重复失败 · 2 人.*<\/summary>/);
 });
 
 test('task projection keeps the human unit at task level and treats calls as internal evidence', () => {
@@ -218,7 +239,33 @@ test('task projection keeps the human unit at task level and treats calls as int
   assert.equal(callPhase({ status: 'queued' }), 'queued');
   assert.equal(callPhaseMeta({ status: 'queued' }).label, '排队中');
   assert.deepEqual(taskSummary({ ...task, callIds: ['c4'] }, [{ id: 'c4', status: 'queued' }]), { total: 1, queued: 1, running: 0, succeeded: 0, failed: 0, awaiting: 0 });
-  assert.deepEqual(TASK_PHASES.confirm, { label: '待你确认', tone: 'amber', lane: 'confirm' });
+  assert.deepEqual(TASK_PHASES.confirm, { label: '已收尾', tone: 'gray', lane: 'recent' });
+});
+
+test('topic priority preserves alerts and pinned work without reviving archived work or transferring calls', () => {
+  const active = { state: 'active', memory: 'warm', finished: true };
+  const tasks = [
+    { ...active, id: 'a', title: '一期', lastActivityAt: 500 },
+    { ...active, id: 'b', topicId: 'a', callIds: ['x'] },
+    { ...active, id: 'c', topicId: 'a', finished: false, lastActivityAt: 600 },
+    { ...active, id: 'd', attention: true, lastActivityAt: 300 },
+    { ...active, id: 'e', pinned: true, lastActivityAt: 1 },
+    { ...active, id: 'f', lastActivityAt: 100 },
+    { ...active, id: 'g', memory: 'cold', lastActivityAt: 50 },
+    { ...active, id: 'h', state: 'archived', attention: true, pinned: true, archivedAt: 2 },
+    { ...active, id: 'i', finished: false },
+  ];
+  const workspace = taskWorkspace(tasks, [{ id: 'x', status: 'failed', delivery: { artifacts: ['check.ps1'] } }]);
+  assert.deepEqual(workspace.lanes.attention.map(topic => topic.id), ['a', 'd']);
+  assert.deepEqual(workspace.lanes.attention[0].entries.map(item => item.task.id), ['b', 'c', 'a']);
+  assert.deepEqual(workspace.lanes.working.map(topic => topic.id), ['i']);
+  assert.equal(workspace.workingCount, 2);
+  assert.equal(workspace.lanes.attention[0].count, 3);
+  assert.deepEqual(workspace.lanes.recent.map(topic => topic.id), ['e', 'f']);
+  assert.deepEqual(workspace.history.map(item => item.id), ['g', 'h']);
+  assert.deepEqual(searchTaskHistory(workspace, '一期 .PS1').map(item => item.id), ['b']);
+  assert.deepEqual(workspace.byTask.get('a').own, []);
+  assert.equal(workspace.anomalies, 1);
 });
 
 test('retired project groups are merged into one collapsed section and remain individually expandable', () => {

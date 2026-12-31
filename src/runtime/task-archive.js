@@ -6,6 +6,7 @@ function assertIdle(root) {
 }
 function blockers(root, context, task) {
   const calls = root.record.moduleCalls.filter(call => task.callIds.includes(call.id));
+  if ([...(root.record.notifications ?? []), ...(root.store?.record?.notifications ?? [])].some(item => item.state === 'pending' && task.callIds.includes(item.callId))) throw new Error('Task still has a pending result notification');
   if (calls.some(call => !CALL_TERMINAL.has(call.status))) throw new Error('Stop or cancel in-flight calls before archiving; the user alone decides completion');
   if (root.record.deliveries.some(delivery => DELIVERY_PENDING.has(delivery.state) && (task.callIds.includes(delivery.callId) || task.instanceIds.includes(delivery.assignment?.instanceId)))) throw new Error('Task still has unsettled deliveries');
   if ((root.record.queries ?? []).some(query => query.taskIds?.includes(task.id) && !['completed', 'failed'].includes(query.status))) throw new Error('Task has a pending Clerk query');
@@ -33,16 +34,19 @@ const clip = (value, max) => typeof value === 'string' ? value.trim().slice(0, m
 export function buildTaskSummary(root, task, plan, nodes, now = Date.now()) {
   const owned = new Set(plan?.seqs ?? []);
   const events = (nodes ?? []).filter(node => owned.has(node.seq));
-  const firstUser = events.find(node => node.type === 'user/message');
+  const exact = new Set((root.context?.state?.turns ?? []).filter(turn => turn.taskIds.length === 1 && turn.taskIds[0] === task.id).flatMap(turn => turn.seqs));
+  const firstUser = events.find(node => node.type === 'user/message' && (!root.context || exact.has(node.seq)) &&
+    [undefined, 'user'].includes((node.data?.message ?? node.data)?.source?.kind));
   const calls = (root.record.moduleCalls ?? []).filter(call => (task.callIds ?? []).includes(call.id));
   const instances = (root.record.moduleInstances ?? []).filter(instance => (task.instanceIds ?? []).includes(instance.id));
   const objectives = calls.map(call => call.objective).filter(Boolean);
   const outputs = calls.map(call => call.result?.summary).filter(Boolean);
   return {
-    title: clip(summaryText(firstUser), SUMMARY_TITLE) || clip(objectives[0], SUMMARY_TITLE) || task.id,
-    objective: clip(objectives.join(' | '), SUMMARY_TEXT),
+    title: task.summary?.title || clip(summaryText(firstUser), SUMMARY_TITLE) || clip(objectives[0], SUMMARY_TITLE) || task.id,
+    objective: clip([task.summary?.latest, ...objectives].filter(Boolean).join(' | '), SUMMARY_TEXT),
     tags: [...new Set(instances.map(instance => instance.alias).filter(Boolean))],
-    outputs: clip(outputs.join(' | '), SUMMARY_TEXT),
+    artifacts: [...(task.summary?.artifacts ?? [])],
+    outputs: clip(outputs.join(' | ') || task.summary?.outputs, SUMMARY_TEXT),
     instanceAliases: instances.map(instance => instance.alias).filter(Boolean),
     moduleRefs: instances.map(instance => instance.moduleRef).filter(Boolean),
     callIds: [...(task.callIds ?? [])],

@@ -13,6 +13,12 @@ library/
 
 四类资产的 API kind 为 `modules`、`skills`、`documents`、`tools`，磁盘目录用单数。每个 native revision 是一个目录，包含 `definition.json`、`manifest.json` 和可选附加文件。资产类别只放包：项目说明和指南在 [docs](<../docs/README.md>)，不要混入 `library/document`，否则目录列举会报告非法包并让覆盖范围变成 incomplete。独立程序工具见[工具管理与授权](../docs/TOOLS.md)。
 
+## 文档正文
+
+文档包的 `definition.json` 使用 `slot-agents/document` v2，固定 `entry: "document.md"`，不再存放 `text`。`document.md` 是唯一正文，按原始 UTF-8 字节写入清单；文件头、换行和尾部空格都是正文的一部分。不要直接修改已发布文件。用[导入导出命令](../docs/DOCUMENTS-CLI.md)或工作台创建新版本。
+
+格式版本与资产 revision 相互独立。原有 v1 内联正文包继续按原摘要读取，不自动迁移。加载器在校验后向模块和草稿提供原有的 `version: 1, text` 接口；正文不计入可继承的附加文件。若旧包已有同名附件，需先处理命名冲突，不能以新正文静默覆盖。
+
 ## 不可变包
 
 [PackageStore](<../src/store/package-store.js>) 负责原子 staging → rename 发布、按 id 串行写入、跨进程合作锁和版本不可覆盖；[AssetLibrary](<../src/module/assets.js>) 在其上做资产定义校验。

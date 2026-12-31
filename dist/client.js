@@ -42,7 +42,8 @@ const CALL_TERMINAL = new Set(CALL_TERMINAL_STATUSES);
 const DELIVERY_PENDING_STATES = Object.freeze(['queued', 'sent', 'unconfirmed']);
 const DELIVERY_PENDING = new Set(DELIVERY_PENDING_STATES);
 
-const DEFAULT_NATIVE_TOOL_NAMES = Object.freeze(['read', 'glob', 'grep', 'write', 'edit', 'bash']);
+const FILE_EDITING_TOOLS = Object.freeze(['read', 'glob', 'grep', 'write', 'edit']);
+const DEFAULT_NATIVE_TOOL_NAMES = Object.freeze([...FILE_EDITING_TOOLS, 'bash']);
 // Image tools are opt-in; generation also requires a host provider.
 const NATIVE_TOOL_NAMES = Object.freeze([...DEFAULT_NATIVE_TOOL_NAMES, 'read_image', 'image_generate']);
 const NATIVE_TOOLS = new Set(NATIVE_TOOL_NAMES);
@@ -111,9 +112,8 @@ function operationalSummary(state = {}) {
   const exceptional = calls.filter(item => ['failed', 'uncertain', 'rejected'].includes(callPhase(item)));
   const requests = (state.requests ?? []).filter(item => canResolve(item, state.rootId, calls, state.sessions));
   const stalled = (state.supervision ?? []).filter(item => item.stall).length;
-  const pressured = (state.instances ?? []).filter(item => item.contextPressure?.over).length;
-  const anomalies = exceptional.length + stalled + pressured;
-  return { active, queued, awaiting, exceptional, requests, stalled, pressured, anomalies };
+  const anomalies = exceptional.length + stalled;
+  return { active, queued, awaiting, exceptional, requests, stalled, anomalies };
 }
 const SESSION_STATE_TONES = Object.freeze({
   working: 'blue', draining: 'amber', queued: 'violet', ready: 'green',
@@ -127,7 +127,7 @@ const TASK_PHASES = Object.freeze({
   waiting: { label: '排队中', tone: 'violet', lane: 'working' },
   working: { label: '进行中', tone: 'blue', lane: 'working' },
   paused: { label: '已暂停', tone: 'amber', lane: 'working' },
-  confirm: { label: '待你确认', tone: 'amber', lane: 'confirm' },
+  confirm: { label: '已收尾', tone: 'gray', lane: 'recent' },
   cancelled: { label: '已中止', tone: 'gray', lane: 'cancelled' },
   archived: { label: '已归档', tone: 'gray', lane: 'archived' },
 });
@@ -143,6 +143,7 @@ function taskPhase(task, calls = []) {
   if (taskCancelled(task)) return 'cancelled';
   if (taskPaused(task)) return 'paused';
   const own = taskCalls(task, calls);
+  if (task.finished === false && !task.provisional && own.every(call => terminalCall(call.status))) return 'working';
   if (!own.length) return task.provisional === true ? 'queued' : 'confirm';
   if (own.every(call => call.status === 'queued')) return 'waiting';
   return own.some(call => !terminalCall(call.status)) ? 'working' : 'confirm';
@@ -194,6 +195,62 @@ function taskLabel(task, calls = []) {
   // internal objective is the closest human-readable identity without copying
   // the user's original request into the dashboard projection.
   return own[0]?.objective ?? '';
+}
+
+// A topic groups cards for display only. Keep the original task rows unchanged:
+// a preference, archive, confirmation or detail lookup always targets one ID.
+function taskWorkspace(tasks = [], calls = []) {
+  const byCall = new Map(calls.map(call => [call.id, call]));
+  const byTask = new Map(), topics = new Map(), history = [], visible = [];
+  const lanes = { attention: [], working: [], recent: [] };
+  let anomalies = 0;
+  for (const task of tasks) {
+    const own = (task.callIds ?? []).map(id => byCall.get(id)).filter(Boolean);
+    const phase = taskPhase(task, own), anomaly = taskHasAnomaly(task, own);
+    const attention = task.attention || anomaly || phase === 'paused';
+    const historical = task.state === 'archived' || (task.memory === 'cold' && !attention && !task.pinned && task.finished !== false);
+    const lane = historical ? 'history' : attention ? 'attention'
+      : phase === 'confirm' || (phase === 'cancelled' && task.finished !== false) ? 'recent' : 'working';
+    const topicId = task.topicId || task.id;
+    const entry = { task, lane, own, phase, topicId, label: taskLabel(task, own), anomaly,
+      time: task.lastActivityAt ?? task.archivedAt ?? task.createdAt ?? 0 };
+    byTask.set(task.id, entry);
+    if (!topics.has(topicId)) topics.set(topicId, { id: topicId, entries: [], time: 0, pinned: false, count: 0 });
+    const topic = topics.get(topicId);
+    topic.count++;
+    if (task.id === topicId) topic.provisional = Boolean(task.provisional);
+    topic.time = Math.max(topic.time, entry.time);
+    if (historical) history.push(task);
+    else {
+      visible.push(task);
+      topic.entries.push(entry);
+      if (task.pinned) topic.pinned = true;
+      if (anomaly) anomalies++;
+    }
+  }
+  const order = { attention: 0, working: 1, recent: 2 };
+  const sorted = [...topics.values()].sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.time - a.time);
+  for (const topic of sorted) {
+    topic.entries.sort((a, b) => order[a.lane] - order[b.lane] || Number(!!b.task.pinned) - Number(!!a.task.pinned) || b.time - a.time);
+    const first = topic.entries[0];
+    const anchor = byTask.get(topic.id);
+    topic.label = (anchor?.topicId === topic.id && anchor.label) || first?.label || topic.id;
+    if (first) lanes[first.lane].push(topic);
+  }
+  const byTime = (a, b) => byTask.get(b.id).time - byTask.get(a.id).time;
+  const workingCount = sorted.filter(topic => topic.entries.some(entry => entry.lane === 'working')).length;
+  return { byTask, topics: sorted, lanes, workingCount, anomalies, visible: visible.sort(byTime), history: history.sort(byTime) };
+}
+
+function searchTaskHistory(workspace, text) {
+  const terms = text.trim().toLowerCase().split(/\s+/);
+  if (!terms[0]) return workspace.history;
+  return [...workspace.byTask.values()].filter(({ task, label, own, topicId }) => {
+    const content = [task.id, topicId, label, workspace.byTask.get(topicId)?.label, ...(task.callIds ?? []),
+      ...(task.instanceIds ?? []), ...own.flatMap(call => [call.objective, call.delivery?.summary, ...(call.delivery?.artifacts ?? [])])]
+      .filter(Boolean).join('\n').toLowerCase();
+    return terms.every(term => content.includes(term));
+  }).sort((a, b) => b.time - a.time).map(entry => entry.task);
 }
 function instanceTone(status) {
   if (status === 'busy') return 'blue';
@@ -354,6 +411,7 @@ const saApiErrorLabel = (status, message) => {
 };
 
 const saAssetKindLabel = value => saZhLabel({ modules: '模块', skills: '技能', documents: '文档', tools: '独立工具包' }, value);
+const saPermissionLabel = value => saZhLabel({ 'read-only': '只读', 'workspace-write': '工作区可写', 'danger-full-access': '完全访问' }, value);
 const saPortTypeLabel = value => saZhLabel({
   string: '字符串', text: '文本', number: '数字', integer: '整数', boolean: '布尔值', object: '对象', array: '数组',
   enum: '枚举', json: 'JSON', document: '文档', skill: '技能', artifact: '产物', agent: '代理', module: '模块', opaque: '不透明类型',
@@ -416,7 +474,7 @@ function Empty({ icon = 'doc', title, children }) {
 function shortId(value) {
   if (!value) return '—';
   const raw = String(value);
-  const tail = raw.startsWith('session-') ? raw.slice(8) : raw;
+  const tail = raw.replace(/^(?:session-|task-group-)/, '');
   return tail.length > 8 ? `${tail.slice(0, 8)}…` : tail;
 }
 function formatTokens(value) {
@@ -512,8 +570,6 @@ const OVERVIEW_STYLE = [
   '.sa-task-board{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}',
   '.sa-task-lane{border:1px solid var(--sa-border);border-radius:10px;background:var(--sa-surface-2);padding:9px;min-width:0;min-height:150px;display:flex;flex-direction:column}',
   '.sa-task-lane[data-lane=working]{background:#f7fbff}',
-  '.sa-task-lane[data-lane=confirm]{background:#fffdf5}',
-  '.sa-task-lane[data-lane=cancelled]{background:#fafafa}',
   '.sa-task-lane-head{display:flex;align-items:center;gap:6px;padding:0 2px 8px}',
   '.sa-task-lane-title{font-size:11.5px;font-weight:700;letter-spacing:.02em}',
   '.sa-task-lane-count{margin-left:auto;min-width:20px;height:18px;padding:0 6px;border-radius:999px;background:#e9edf1;color:#5d6873;font-size:10px;font-weight:700;display:inline-flex;align-items:center;justify-content:center}',
@@ -653,6 +709,7 @@ function MemberCards({ sessions, openSession, onRenameMember }) {
     const state = memberStateOf(member);
     const label = memberDisplayName(member), roleAndPosition = memberRoleAndPosition(member);
     const custom = label !== roleAndPosition;
+    const warning = member.repeatedFailure;
     return h('article', { className: 'sa-member', key: member.id, 'data-tone': roleTone[member.role] ?? 'gray',
       title: member.id ? `${label}${custom ? ` · ${roleAndPosition}` : ''} (${member.id}) · ${member.stateReason || '角色会话'} · 双击打开对应对话` : (member.stateReason || '角色会话不可用'),
       onDoubleClick: event => { if (member.id && !event?.target?.closest?.('button')) openSession?.(member.id); } },
@@ -660,6 +717,9 @@ function MemberCards({ sessions, openSession, onRenameMember }) {
         h('strong', null, label),
         StatusPill({ tone: sessionStateTone(state), label: saSessionStateLabel(state) })),
       h('div', { className: 'sa-member-meta' }, [custom ? roleAndPosition : null, member.stateReason || '状态原因不可用'].filter(Boolean).join(' · ')),
+      warning ? h('div', { className: 'sa-member-meta' }, warning.period === 1
+        ? `${warning.tool} 同参数、同一错误连续出现至少 ${warning.repeats} 次。仅提醒，未暂停。`
+        : `相同的 ${warning.period} 步失败序列已重复至少 ${warning.repeats} 次，最近工具：${warning.tool}。仅提醒，未暂停。`) : null,
       member.contextUsage ? ContextMeter({ usage: member.contextUsage }) : h('div', { className: 'sa-muted' }, contextLabel(member.contextUsage)),
       member.id && typeof openSession === 'function' ? h('button', { type: 'button', className: 'sa-btn sa-btn-sm',
         'aria-label': `查看对话：${label}`, onClick: () => openSession(member.id) }, '查看对话') : null,
@@ -677,11 +737,16 @@ function OrganizationTree({ instances, sessions, renderInstance, openSession, on
   const retired = new Set(retiredItems.map(instance => instance.id));
   const visibleSessions = sessions.filter(member => memberVisible(member)
     && (!member.instanceId || !retired.has(member.instanceId)));
-  const branch = node => h('details', { key: node.item.id, open: true, className: 'sa-org-branch' },
-    h('summary', null, node.item.alias ?? node.item.id),
-    renderInstance(node.item),
-    MemberCards({ sessions: visibleSessions.filter(member => member.instanceId === node.item.id), openSession, onRenameMember }),
-    ...node.children.map(branch));
+  const branch = node => {
+    const members = visibleSessions.filter(member => member.instanceId === node.item.id);
+    const warned = members.filter(member => member.repeatedFailure).length;
+    return h('details', { key: node.item.id, open: true, className: 'sa-org-branch' },
+      h('summary', null, node.item.alias ?? node.item.id,
+        warned ? StatusPill({ tone: 'amber', label: `工具重复失败 · ${warned} 人` }) : null),
+      renderInstance(node.item),
+      MemberCards({ sessions: members, openSession, onRenameMember }),
+      ...node.children.map(branch));
+  };
   const forest = instanceForest(instances.filter(instance => instance.status !== 'retired'));
   return h('div', { className: 'sa-organization' },
     MemberCards({ sessions: visibleSessions.filter(member => !member.instanceId), openSession, onRenameMember }),
@@ -712,7 +777,8 @@ function RequestInbox({ state, rootId, busy, disabled, resolve }) {
   return h('div', null, requests.length ? null : h('p', { className: 'sa-muted' }, '没有待处理请求。'),
     ...requests.map(item => h('article', { className: 'sa-row sa-request-row', key: item.id },
       h('div', { className: 'sa-row-main' },
-        h('div', { className: 'sa-row-title' }, `${workbenchRequestTypeLabel(item.type)} · ${item.reason ?? item.id}`),
+        h('div', { className: 'sa-row-title' }, `${item.planRevision ? '申请追加一次计划修订' : workbenchRequestTypeLabel(item.type)} · ${item.reason ?? item.id}`),
+        item.planRevision ? h('div', { className: 'sa-row-meta' }, `调用 ${item.assignment?.callId ?? '未知'} · 工作项 ${item.planRevision.taskId} · 已用 ${item.planRevision.atRevision} 次。approve 仅追加一次；reject 将取消该调用。`) : null,
         h('div', { className: 'sa-row-meta', title: `${item.id} · ${item.from} → ${item.to}` },
           `${caption(item.from)} → ${caption(item.to)}`, item.to !== rootId ? ' · 只读：此请求发给所属负责人'
             : disabled ? ' · 团队暂停或禁用，暂不能答复' : !actionable(item) ? ' · 当前无法答复，请刷新核对岗位和调用状态' : ''),
@@ -725,17 +791,22 @@ function HandoffSummary({ state }) {
   const deliveries = state.deliveries ?? [], supervision = state.supervision ?? [];
   const pending = deliveries.filter(item => DELIVERY_PENDING.has(item.state));
   const exceptional = (state.calls ?? []).filter(item => ['failed', 'indeterminate', 'cancel-requested'].includes(item.status));
+  const paused = new Set((state.calls ?? []).filter(call => call.status === 'paused').map(call => call.id));
   return h('div', null,
-    h('p', { className: 'sa-muted' }, `待交接 ${pending.length} · 未确认 ${deliveries.filter(item => item.state === 'unconfirmed').length} · 异常 ${exceptional.length} · 受监督 ${supervision.length} · 停滞 ${supervision.filter(item => item.stall).length}`),
+    h('p', { className: 'sa-muted' }, `待交接 ${pending.length} · 未确认 ${deliveries.filter(item => item.state === 'unconfirmed').length} · 异常 ${exceptional.length} · 受监督 ${supervision.length} · 疑似停滞 ${supervision.filter(item => item.stall && !paused.has(item.callId)).length}`),
     ...pending.map(item => h('div', { className: 'sa-row', key: item.id }, `${saDeliveryPurposeLabel(item.purpose)} · ${saStatusLabel(item.state)} · ${item.id}${item.callId ? ` · ${item.callId}` : ''}`)),
     ...exceptional.map(item => h('div', { className: 'sa-row', key: item.id }, `${item.id} · ${saStatusLabel(item.status)} · ${item.objective ?? ''}`)),
-    ...supervision.map((item, index) => h('div', { className: 'sa-row', key: item.callId ?? index }, `${item.callId ?? item.id ?? '调用'} · ${item.stall ? '已停滞' : '监测中'}${item.status ? ` · ${saStatusLabel(item.status)}` : ''}`)));
+    ...supervision.map((item, index) => h('div', { className: 'sa-row', key: item.callId ?? index }, `${item.callId ?? item.id ?? '调用'} · ${paused.has(item.callId) ? '已暂停' : item.stall ? '疑似停滞，待复核' : '监测中'}${item.status ? ` · ${saStatusLabel(item.status)}` : ''}`)));
 }
 const WORKBENCH_STYLE = `
 .slot-module-dashboard .sa-shell{container-type:inline-size}
 .slot-module-dashboard :is(.sa-task-board,.sa-board,.sa-organization,.sa-tools,.sa-asset-workspace,.sa-request-row,.sa-call,.sa-fold){min-width:0;overflow-wrap:anywhere}
-.slot-module-dashboard .sa-task-lane[data-lane=cancelled]{grid-column:1/-1;min-height:0}
-.slot-module-dashboard .sa-task-lane[data-lane=cancelled]:has(.sa-lane-empty){display:none}
+.slot-module-dashboard .sa-task-lane[data-lane=recent]{grid-column:1/-1;min-height:0}
+.slot-module-dashboard .sa-task-lane[data-lane=recent] .sa-task-lane-body{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));align-items:start}
+.slot-module-dashboard .sa-topic{min-width:0}
+.slot-module-dashboard .sa-topic-title{font-weight:600;font-size:13px;overflow-wrap:anywhere;margin:0 2px 6px}
+.slot-module-dashboard .sa-topic-more>summary{cursor:pointer;padding:6px 2px;font-size:12px;color:var(--sa-muted)}
+.slot-module-dashboard .sa-topic-more .sa-task-card+.sa-task-card{margin-top:6px}
 .slot-module-dashboard :is(.sa-task-meta,.sa-call-meta,.sa-call-hint,.sa-member-meta,.sa-context,.sa-call-note,.sa-instance-note,.sa-lane-empty,.sa-task-id,.sa-call-id){font-size:12px;color:var(--sa-muted)}
 .slot-module-dashboard :is(.sa-task-title,.sa-call-title,.sa-task-lane-title,.sa-member-head strong){font-size:13px;line-height:1.5}
 .slot-module-dashboard .sa-task-note{font-size:12px}
@@ -878,6 +949,255 @@ function DependencyView({ rootId, request, kind, reference, onSelect, onError })
 }
 
 
+const permissionRef = ({ id, revision, hash }) => ({ id, revision, hash });
+const permissionMatches = (ref, selected) => ref?.id === selected.id && ref.revision === selected.revision && ref.hash === selected.hash;
+const permissionTools = row => row.tools.join('、') || '无';
+const permissionDigest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+
+// A version preview and the workspace-wide list are deliberately independent:
+// revocation must still work if a published module can no longer be resolved.
+async function readPositionPermissions(request, rootId, reference, signal) {
+  const query = new URLSearchParams({ rootId, ...(reference ? permissionRef(reference) : {}) });
+  const data = await request(`/position-permissions?${query}`, undefined, signal);
+  const rows = reference ? data?.positions : data?.grants;
+  if (typeof data?.workspace !== 'string' || !data.workspace || !Array.isArray(rows) || rows.some(row =>
+    !row?.moduleRef?.id || !Number.isSafeInteger(row.moduleRef.revision) || !permissionDigest(row.moduleRef.hash) ||
+    !permissionDigest(row.key) || !permissionDigest(row.definitionHash) || !row.position || !row.preset ||
+    !Array.isArray(row.tools) || row.tools.some(tool => typeof tool !== 'string') ||
+    (row.workspace !== undefined && row.workspace !== data.workspace) ||
+    (reference && !permissionMatches(row.moduleRef, reference)))) throw new Error('岗位权限信息与当前选择不符，请刷新后重试。');
+  return { workspace: data.workspace, rootMode: data.rootMode, rows };
+}
+
+function permissionAction(row, reference) {
+  if (!row.key) return null;
+  if (!reference || row.granted === true) return 'revoke';
+  if (!row.error && row.granted === false && row.needsGrant === true && ['workspace-write', 'danger-full-access'].includes(row.preset)) return 'grant';
+  return null;
+}
+
+async function changePositionPermission({ request, rootId, reference, snapshot, row, current, host = globalThis.window }) {
+  if (!current()) return false;
+  const action = permissionAction(row, reference);
+  if (!action || !snapshot.rows.includes(row) || (reference && !permissionMatches(row.moduleRef, reference))) {
+    throw new Error('岗位权限已变化，请刷新后重试。');
+  }
+  if (typeof host?.confirm !== 'function') throw new Error('更改岗位授权需要人工确认对话框。');
+  const ref = row.moduleRef;
+  const prompt = [
+    action === 'grant' ? '允许并记住这项岗位权限？' : '撤销这项岗位授权？',
+    `工作区：${snapshot.workspace}`, `模块：${ref.id}@${ref.revision} · 岗位：${row.position}`,
+    `权限：${saPermissionLabel(row.preset)}（${row.preset}）`,
+    action === 'grant' ? '适用于本工作区当前及今后所有使用此模块版本和岗位的会话与实例，不限于本次任务或某条命令。执行时不逐次询问。' : '',
+    action === 'grant' && row.preset === 'danger-full-access' ? '完全访问不受文件沙箱限制，可能读写工作区外的文件或执行任意命令。' : '',
+    '撤销只移除额外授权，不降低根会话已有权限。撤销不会停止正在执行的操作。', `声明工具：${permissionTools(row)}`, `版本哈希：${ref.hash}`, `定义哈希：${row.definitionHash}`,
+  ].filter(Boolean).join('\n');
+  if (host.confirm(prompt) !== true || !current()) return false;
+  const body = { rootId, ...(action === 'grant' ? permissionRef(ref) : {}), key: row.key, confirm: action };
+  const result = await request(`/position-${action}`, body);
+  if (result?.ok !== true) throw new Error('未确认授权变更结果，请刷新核对。');
+  return true;
+}
+
+function PositionPermissionRows({ reference, rows, change, busy }) {
+  if (!rows.length) return h('p', { className: 'sa-muted' }, reference ? '此版本没有明确申请权限的岗位。如需单独设置，请在 Agent 岗位声明 permissions.preset 并发布新版本。' : '本工作区没有已记住的岗位授权。');
+  return rows.map(row => {
+    const action = permissionAction(row, reference);
+    const target = `${row.moduleRef.id}@${row.moduleRef.revision} · ${row.position}`;
+    const status = action === 'revoke' ? '已记住' : action === 'grant' ? '需授权' : row.error || row.needsGrant !== false ? '不可授权' : '无需额外授权';
+    const label = action === 'grant' ? '允许并记住' : '撤销';
+    return h('div', { key: row.key || row.position, className: 'sa-row' },
+      h('div', { className: 'sa-row-main' },
+        h('div', { className: 'sa-row-title' }, reference ? row.position : target),
+        h('div', { className: 'sa-row-meta' }, `${saPermissionLabel(row.preset)} · ${status}`),
+        h('div', { className: 'sa-row-meta' }, `声明工具：${permissionTools(row)}`),
+        row.error ? h('div', { role: 'alert', className: 'sa-alert sa-alert-error' }, row.error) : null,
+        h('details', { className: 'sa-row-meta' }, h('summary', null, '核对指纹'),
+          h('div', null, `版本：${row.moduleRef.hash}`), h('div', null, `定义：${row.definitionHash}`))),
+      action ? h('button', { type: 'button', className: 'sa-btn sa-btn-sm', disabled: busy, 'aria-label': `${label}：${target}`,
+        onClick: () => change(row) }, label) : null);
+  });
+}
+
+function PositionPermissions({ rootId, request, reference, grantRevision, onChanged }) {
+  const [refresh, setRefresh] = useState(0);
+  const [state, setState] = useState(null);
+  const active = useRef(null);
+  const identity = JSON.stringify([rootId, reference, grantRevision, refresh]);
+  // Use a fresh scope even for A → B → A; neither an old response nor a
+  // retained click handler should regain authority on the second A.
+  if (active.current?.identity !== identity) active.current = { identity };
+  const scope = active.current;
+  const current = () => active.current === scope && scope.live;
+  useEffect(() => {
+    const controller = new AbortController();
+    scope.live = true;
+    readPositionPermissions(request, rootId, reference, controller.signal).then(snapshot => {
+      if (current() && !controller.signal.aborted) setState({ scope, snapshot });
+    }).catch(error => {
+      if (current() && !controller.signal.aborted) setState({ scope, error: error.message });
+    });
+    return () => { scope.live = false; controller.abort(); };
+  }, [scope]);
+  const { snapshot, error, saving } = state?.scope === scope ? state : {};
+  const change = async row => {
+    if (!current() || scope.locked) return;
+    scope.locked = true;
+    setState({ scope, snapshot, saving: true });
+    try {
+      if (await changePositionPermission({ rootId, request, reference, snapshot, row, current })) {
+        onChanged(`${permissionAction(row, reference) === 'grant' ? '已记住' : '已撤销'}：${row.moduleRef.id}@${row.moduleRef.revision} · ${row.position}`);
+      } else if (current()) { scope.locked = false; setState({ scope, snapshot }); }
+    } catch (err) {
+      if (current()) setState({ scope, error: err.message });
+    }
+  };
+  const title = reference ? '岗位权限' : '本工作区已记住的岗位授权';
+  const busy = saving || (!snapshot && !error);
+  return h('section', { className: 'sa-section-gap', 'aria-label': title, 'aria-busy': busy, style: { overflowWrap: 'anywhere' } },
+    h('div', { className: 'sa-top-actions' }, h('strong', null, title),
+      h('button', { type: 'button', className: 'sa-btn sa-btn-sm', disabled: busy, onClick: () => setRefresh(value => value + 1) }, '刷新权限')),
+    busy ? h('div', { role: 'status', className: 'sa-muted' }, saving ? '正在更新授权…' : '正在读取岗位权限…') : null,
+    error ? h('p', { role: 'alert', className: 'sa-alert sa-alert-error' }, error) : null,
+    snapshot ? h('div', null,
+      h('div', { className: 'sa-muted' }, reference ? `根会话：${saPermissionLabel(snapshot.rootMode)}` : `工作区：${snapshot.workspace}`),
+      reference ? null : h('div', { className: 'sa-muted' }, '如需授权，请在模块目录中点「查看」，进入精确版本的「岗位权限」。'),
+      h(PositionPermissionRows, { reference, rows: snapshot.rows, change, busy })) : null);
+}
+
+
+const documentLimit = 512 * 1024;
+const validDocumentId = id => /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/.test(id) && !['constructor', 'prototype'].includes(id);
+const docButton = (label, onClick, disabled = false) => h('button', { type: 'button', className: 'sa-btn sa-btn-sm', onClick, disabled }, label);
+
+async function importMarkdown(file) {
+  if (!/\.(md|markdown)$/i.test(file.name)) throw new Error('请选择 .md 或 .markdown 文件');
+  if (file.size > documentLimit) throw new Error('正文超过 512 KiB');
+  const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await file.arrayBuffer());
+  if (text.includes('\0')) throw new Error('请选择 UTF-8 文本文件');
+  const name = file.name.replace(/\.[^.]+$/, '');
+  return { id: validDocumentId(name) ? name : '', title: text.match(/^\uFEFF?#[ \t]+(.+)$/m)?.[1] ?? name, text };
+}
+
+function downloadMarkdown({ id, text }) {
+  const link = document.createElement('a');
+  link.download = `${(id || 'document').replace(/[^A-Za-z0-9._-]/g, '-')}.md`;
+  link.href = URL.createObjectURL(new Blob([text], { type: 'text/markdown;charset=utf-8' }));
+  try { link.click(); } finally { setTimeout(() => URL.revokeObjectURL(link.href), 1000); }
+}
+
+// Only create React text nodes and fixed tags. No HTML, active links or remote resources.
+function MarkdownPreview({ text }) {
+  const blocks = [];
+  const lines = text.replace(/^\uFEFF/, '').split(/\r\n?|\n/);
+  const inline = line => line.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).map((part, key) => key % 2 === 0 ? part
+    : part.startsWith('`') ? h('code', { key }, part.slice(1, -1)) : h('strong', { key }, part.slice(2, -2)));
+  let i = 0;
+  // Bound DOM work on generated or very large documents; source remains complete.
+  if (lines.length > 3000 || text.length > 100000) return h('div', null, h('p', { className: 'sa-muted' }, '长文档显示完整 Markdown 原文。'), h('pre', { className: 'sa-code' }, text));
+  while (i < lines.length) {
+    const key = i, line = lines[i++];
+    if (!line.trim()) continue;
+    const heading = /^(#{1,6})\s+(.+)/.exec(line);
+    const list = /^([-*+]|\d+\.)\s+/.exec(line);
+    if (line.startsWith('```')) {
+      const start = i;
+      while (i < lines.length && !/^```\s*$/.test(lines[i])) i++;
+      blocks.push(h('pre', { key, className: 'sa-code' }, lines.slice(start, i++).join('\n')));
+    } else if (heading) blocks.push(h(`h${Math.min(6, heading[1].length + 2)}`, { key }, inline(heading[2])));
+    else if (list) {
+      const ordered = list[1].endsWith('.'), marker = ordered ? /^\d+\.\s+/ : /^[-*+]\s+/;
+      while (i < lines.length && marker.test(lines[i])) i++;
+      blocks.push(h(ordered ? 'ol' : 'ul', { key, start: ordered ? parseInt(list[1], 10) : undefined },
+        lines.slice(key, i).map((item, index) => h('li', { key: index }, inline(item.replace(marker, ''))))));
+    } else blocks.push(h(line.startsWith('> ') ? 'blockquote' : 'div', { key, style: { whiteSpace: 'pre-wrap', marginTop: !lines[key - 1]?.trim() ? '0.7em' : 0 } }, inline(line.replace(/^> /, ''))));
+  }
+  return h('article', { 'aria-label': 'Markdown 预览', style: { maxHeight: '42vh', overflow: 'auto', lineHeight: 1.65 } }, blocks);
+}
+
+function DocumentView({ definition, edit, disabled }) {
+  return h('section', null,
+    h('div', { className: 'sa-card-sub' }, definition.title),
+    h('p', { className: 'sa-muted' }, String(definition.description ?? ''), definition.tags?.length ? ` · ${definition.tags.join('、')}` : ''),
+    h('div', { className: 'sa-top-actions' }, docButton('导出 Markdown', () => downloadMarkdown(definition)), edit && docButton(edit.label, edit.open, disabled)),
+    h(MarkdownPreview, { text: definition.text }),
+    h('details', null, h('summary', null, 'Markdown 原文'), h('pre', { className: 'sa-code' }, definition.text)));
+}
+
+// LCS for the changed range only; fall back to a whole hunk for large rewrites.
+function documentDiff(before, after) {
+  if (before === after) return '正文相同';
+  const a = before.split('\n'), b = after.split('\n');
+  let start = 0, endA = a.length, endB = b.length;
+  while (start < endA && start < endB && a[start] === b[start]) start++;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) { endA--; endB--; }
+  const width = endB - start + 1, size = (endA - start + 1) * width;
+  const table = size <= 1000000 ? new Uint32Array(size) : null;
+  if (table) for (let i = endA - 1; i >= start; i--) for (let j = endB - 1; j >= start; j--) {
+    const k = (i - start) * width + j - start;
+    table[k] = a[i] === b[j] ? table[k + width + 1] + 1 : Math.max(table[k + width], table[k + 1]);
+  }
+  const result = [`@@ -${start + 1},${endA - start} +${start + 1},${endB - start} @@`];
+  let i = start, j = start;
+  while (i < endA || j < endB) {
+    const k = (i - start) * width + j - start;
+    if (i < endA && j < endB && a[i] === b[j]) { result.push(`  ${a[i++]}`); j++; }
+    else if (i < endA && (j === endB || !table || table[k + width] >= table[k + 1])) result.push(`- ${a[i++]}`);
+    else result.push(`+ ${b[j++]}`);
+  }
+  return result.join('\n').replaceAll('\r', '␍');
+}
+
+function resultDocuments(call) {
+  if (call?.status !== 'succeeded' || !call.result) throw new Error('未找到成功调用的完整结果');
+  const options = Object.entries(call.result.outputs ?? {}).map(([port, output]) => {
+    const value = output && Object.hasOwn(output, 'value') ? output.value : output;
+    const text = typeof value === 'string' ? value : typeof value?.text === 'string' ? value.text : JSON.stringify(value, null, 2);
+    return { port, text };
+  });
+  if (typeof call.result.summary === 'string') options.push({ port: '调用摘要', text: call.result.summary });
+  return options;
+}
+
+function DocumentEditor({ source, busy, onSave, onCancel }) {
+  const [form, setForm] = useState({ id: '', title: '', description: '', tags: [], text: '', ...source.definition });
+  const [tags, setTags] = useState(form.tags.join('、'));
+  const [reading, setReading] = useState(false);
+  const [error, setError] = useState('');
+  const [preview, setPreview] = useState(false);
+  const disabled = busy || reading;
+  const locked = !!(source.base || source.draftId);
+  const input = { width: '100%', minWidth: 0, boxSizing: 'border-box' };
+  const field = (key, label) => h('label', null, label, h('input', { style: input, disabled: disabled || (key === 'id' && locked), value: form[key],
+    onChange: event => setForm({ ...form, [key]: event.target.value }) }));
+  const load = async event => {
+    const file = event.target.files?.[0]; event.target.value = '';
+    if (!file || (form.text && !globalThis.confirm('替换编辑器中的正文？'))) return;
+    setReading(true); setError('');
+    try {
+      const imported = await importMarkdown(file);
+      setForm({ ...form, id: form.id || imported.id, title: form.title || imported.title, text: imported.text });
+    } catch (err) { setError(err.message); } finally { setReading(false); }
+  };
+  const bytes = new TextEncoder().encode(form.text).length;
+  const save = () => onSave({ ...form, format: 'slot-agents/document', version: 1, title: form.title.trim() || form.id,
+    tags: tags === form.tags.join('、') ? form.tags : tags.split(/[,，、]/).map(tag => tag.trim()).filter(Boolean) });
+  return h('section', { className: 'sa-card', 'aria-label': '文档草稿编辑器' },
+    h('h3', { className: 'sa-card-sub' }, source.draftId ? '编辑文档草稿 · 保存后替换原草稿' : source.base ? `基于 ${source.base.id}@${source.base.revision} 创建草稿` : '新建文档草稿'),
+    h('label', null, '导入 Markdown · UTF-8，最大 512 KiB ', h('input', { type: 'file', accept: '.md,.markdown', disabled, onChange: load, style: { maxWidth: '100%' } })),
+    error ? h('p', { role: 'alert' }, error) : null,
+    h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(min(100%,190px),1fr))', gap: 8 } },
+      field('id', '文档 ID（英文或数字开头，可含 . _ -）'), field('title', '标题'), field('description', '描述'),
+      h('label', null, '标签（顿号分隔）', h('input', { style: input, disabled, value: tags, onChange: event => setTags(event.target.value) }))),
+    h('div', { className: 'sa-top-actions' }, docButton(preview ? '返回编辑' : '预览 Markdown', () => setPreview(!preview)), h('span', { className: 'sa-muted' }, `正文 ${bytes} / ${documentLimit} 字节`)),
+    preview ? h(MarkdownPreview, { text: form.text }) : h('textarea', { 'aria-label': 'Markdown 正文', rows: 12, style: { ...input, resize: 'vertical', fontFamily: 'monospace' }, disabled, value: form.text,
+      onChange: event => setForm({ ...form, text: event.target.value }) }),
+    form.id && !validDocumentId(form.id) ? h('p', { role: 'alert' }, '请检查文档 ID（最多 120 字符，不能为 constructor 或 prototype）。') : null,
+    h('div', { className: 'sa-top-actions' }, docButton('保存草稿', save, disabled || bytes > documentLimit || !validDocumentId(form.id)),
+      docButton('导出 Markdown', () => downloadMarkdown(form), disabled), docButton('取消编辑', onCancel, disabled)));
+}
+
+
 const ASSET_KINDS = ['modules', 'skills', 'documents', 'tools'];
 function packageToolExample({ id, revision, hash }) {
   return {
@@ -890,12 +1210,8 @@ const assetExact = card => ({ id: card.id, revision: card.revision, hash: card.h
 const assetObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const assetButton = (label, onClick, disabled = false) => h('button', { type: 'button', className: 'sa-btn sa-btn-sm', onClick, disabled }, label);
 
-/**
- * Read-only asset catalog plus the single human draft-approval surface.
- * Drafts are created by the Coordinator/Supervisor or programmatic seed/ops;
- * this component never creates, edits or derives a draft.
- */
-function AssetWorkspace({ rootId, request, onError, toolsOnly = false }) {
+/** Published assets are immutable; manual authoring is limited to document drafts. */
+function AssetWorkspace({ rootId, request, onError, toolsOnly = false, calls = [] }) {
   const [kind, setKind] = useState(toolsOnly ? 'tools' : 'modules');
   const [query, setQuery] = useState('');
   const [listing, setListing] = useState(null);
@@ -904,8 +1220,17 @@ function AssetWorkspace({ rootId, request, onError, toolsOnly = false }) {
   const [versions, setVersions] = useState(null);
   const [drafts, setDrafts] = useState([]);
   const [preview, setPreview] = useState(null);
+  const [editor, setEditor] = useState(null);
+  const [comparison, setComparison] = useState(null);
+  const [outputs, setOutputs] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [showGrants, setShowGrants] = useState(false);
+  const [grantRevision, setGrantRevision] = useState(0);
+  const [grantNotice, setGrantNotice] = useState(null);
+  const permissionProps = { rootId, request, grantRevision, onChanged: message => {
+    setGrantNotice({ rootId, message }); setGrantRevision(value => value + 1);
+  } };
 
   const fail = err => { const message = err?.message ?? String(err); setError(message); onError?.(message); };
   const loadDrafts = async () => {
@@ -916,22 +1241,39 @@ function AssetWorkspace({ rootId, request, onError, toolsOnly = false }) {
     setBusy(true); setError('');
     try {
       const result = await request(`/assets?${new URLSearchParams({ rootId, kind: nextKind, query: nextQuery })}`);
-      setKind(nextKind); setQuery(nextQuery); setListing(result); setSelected(null); setDetail(null); setVersions(null);
+      setKind(nextKind); setQuery(nextQuery); setListing(result); setSelected(null); setDetail(null); setVersions(null); setComparison(null); setOutputs(null);
     } catch (err) { fail(err); }
     finally { setBusy(false); }
   };
   useEffect(() => { browse(); if (!toolsOnly) loadDrafts().catch(fail); }, [rootId]);
+  const getDocument = ref => request(`/document?${new URLSearchParams({ rootId, ...assetExact(ref) })}`);
   const select = async (card, offset = 0) => {
     const ref = assetExact(card);
-    setBusy(true); setError(''); setSelected(ref); setDetail(null);
+    setBusy(true); setError(''); setSelected(ref); setDetail(null); setComparison(null);
     try {
-      const result = await request(`/asset?${new URLSearchParams({ rootId, kind, ...ref, offset: String(offset), limit: '4000' })}`);
+      const result = kind === 'documents' ? await getDocument(ref) : await request(`/asset?${new URLSearchParams({ rootId, kind, ...ref, offset: String(offset), limit: '4000' })}`);
       setDetail(result);
     } catch (err) { fail(err); }
     finally { setBusy(false); }
   };
+  const compare = async version => {
+    setBusy(true); setError(''); setComparison(null);
+    try {
+      const other = await getDocument(version);
+      setComparison({ version, diff: documentDiff(other.definition.text, detail.definition.text) });
+    } catch (err) { fail(err); } finally { setBusy(false); }
+  };
+  const readOutputs = async callId => {
+    setOutputs(null); setError('');
+    if (!callId) return;
+    setBusy(true);
+    try {
+      const { call } = await request(`/call?${new URLSearchParams({ rootId, callId })}`);
+      setOutputs({ callId, items: resultDocuments(call) });
+    } catch (err) { fail(err); } finally { setBusy(false); }
+  };
   const loadVersions = async card => {
-    setBusy(true); setError('');
+    setBusy(true); setError(''); setComparison(null);
     try { setVersions(await request(`/asset-versions?${new URLSearchParams({ rootId, kind, id: card.id })}`)); }
     catch (err) { fail(err); }
     finally { setBusy(false); }
@@ -941,6 +1283,15 @@ function AssetWorkspace({ rootId, request, onError, toolsOnly = false }) {
     try { setPreview({ ...(await request(`/draft?${new URLSearchParams({ rootId, draftId })}`)), draftId, rootId }); }
     catch (err) { fail(err); }
     finally { setBusy(false); }
+  };
+  const saveDocument = async definition => {
+    setBusy(true); setError('');
+    try {
+      const { draftId } = await request('/document-draft', { rootId, ...editor, definition });
+      setEditor(null); setPreview(null);
+      await loadDrafts();
+      await openPreview(draftId);
+    } catch (err) { fail(err); } finally { setBusy(false); }
   };
   const approve = async () => {
     if (!preview || preview.rootId !== rootId || !preview.valid || !/^[a-f0-9]{64}$/.test(preview.contentHash ?? '')) throw new Error('请先打开通过校验的待批准草稿');
@@ -967,7 +1318,7 @@ function AssetWorkspace({ rootId, request, onError, toolsOnly = false }) {
     setBusy(true); setError('');
     try {
       await request('/asset-quarantine', { rootId, kind, id: selected.id, revision: selected.revision, hash: selected.hash, reason });
-      setSelected(null); setDetail(null); setVersions(null);
+      setSelected(null); setDetail(null); setVersions(null); setComparison(null);
       if (!toolsOnly) await loadDrafts();
       await browse();
     } catch (err) { fail(err); }
@@ -989,15 +1340,27 @@ function AssetWorkspace({ rootId, request, onError, toolsOnly = false }) {
   const entries = listing?.entries ?? listing?.cards ?? [];
   const page = detail?.page;
   return h('section', { className: 'sa-card sa-asset-workspace', 'aria-label': '资产工作区' },
-    toolsOnly ? null : h('h2', { className: 'sa-card-title' }, '资产工作区 · 只读目录与人工批准'),
-    toolsOnly ? null : h('p', { className: 'sa-muted' }, '草稿由 Coordinator/Supervisor 或程序产生；人类只批准/拒绝。这里不创建、不编辑、不执行资产。'),
+    toolsOnly ? null : h('h2', { className: 'sa-card-title' }, '资产工作区 · 目录与人工批准'),
+    toolsOnly ? null : h('p', { className: 'sa-muted' }, '选择文档可导入或编辑 Markdown 草稿，保存不发布。发布与授权分开确认。选择模块 → 查看 → 岗位权限可授权；「本工作区岗位授权」可撤销。'),
+    !toolsOnly && grantNotice && grantNotice.rootId === rootId ? h('p', { role: 'status', className: 'sa-muted' }, grantNotice.message) : null,
     h('div', { className: 'sa-workbench-toolbar' },
       toolsOnly ? h('strong', null, '独立工具包') : h('select', { 'aria-label': '资产类型', value: kind, disabled: busy, onChange: event => browse(event.target.value, '') }, ...ASSET_KINDS.map(value => h('option', { key: value, value }, saAssetKindLabel(value)))),
       h('input', { type: 'search', 'aria-label': '搜索资产', value: query, disabled: busy, onChange: event => setQuery(event.target.value), placeholder: '按标题、id 或标签搜索',
         onKeyDown: event => { if (event.key === 'Enter' && !event.nativeEvent?.isComposing && rootId && !busy) { event.preventDefault(); browse(); } } }),
       assetButton('搜索', () => browse(), busy || !rootId),
-      query ? assetButton('清除搜索', () => browse(kind, ''), busy || !rootId) : null),
+      query ? assetButton('清除搜索', () => browse(kind, ''), busy || !rootId) : null,
+      toolsOnly ? null : h('button', { type: 'button', className: 'sa-btn sa-btn-sm', disabled: !rootId, 'aria-expanded': showGrants,
+        onClick: () => setShowGrants(value => !value) }, showGrants ? '收起本工作区岗位授权' : '本工作区岗位授权')),
+    !toolsOnly && showGrants ? h(PositionPermissions, permissionProps) : null,
     error ? h('p', { className: 'sa-alert sa-alert-error', role: 'alert' }, error) : null,
+    !toolsOnly && kind === 'documents' && !editor ? h('div', { className: 'sa-workbench-toolbar' },
+      assetButton('新建 / 导入 Markdown', () => setEditor({}), busy),
+      h('select', { 'aria-label': '模块结果转文档草稿', value: outputs?.callId ?? '', disabled: busy, style: { maxWidth: '100%' }, onChange: event => readOutputs(event.target.value) },
+        h('option', { value: '' }, '模块结果转草稿 · 选择成功调用'),
+        ...calls.filter(call => call.status === 'succeeded').map(call => h('option', { key: call.id, value: call.id }, `${call.objective || '未命名调用'} · ${call.id} · ${call.acceptance === 'accepted' ? '已接受' : '未接受'}`))),
+      outputs ? h('div', { className: 'sa-top-actions' }, outputs.items.length ? '选择输出：' : '该调用没有可用输出。',
+        ...outputs.items.map(({ port, text }) => assetButton(port, () => setEditor({ definition: { title: port, description: `来自模块调用 ${outputs.callId} · ${port}`, text } }), busy))) : null) : null,
+    editor ? h(DocumentEditor, { source: editor, busy, onSave: saveDocument, onCancel: () => setEditor(null) }) : null,
     listing && listing.coverage?.complete !== true ? h('p', { className: 'sa-alert', role: 'status' }, '目录覆盖不完整，未列出的条目不一定不存在。') : null,
     ...(listing?.errors ?? []).map((item, index) => h('p', { key: index, className: 'sa-muted' }, item.message ?? assetStringify(item))),
     h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(min(100%, 310px),1fr))', gap: '14px', alignItems: 'start' } },
@@ -1014,17 +1377,25 @@ function AssetWorkspace({ rootId, request, onError, toolsOnly = false }) {
         h('h3', { className: 'sa-card-sub' }, '精确版本'),
         selected ? h('div', null,
           h('p', { className: 'sa-muted' }, `${selected.id}@${selected.revision} · ${selected.hash}`),
+          kind === 'documents' && detail ? h(DocumentView, { definition: detail.definition, disabled: busy || !!editor,
+            edit: detail.scope === 'global' ? null : { label: '基于此版本创建草稿', open: () => setEditor({ base: selected, definition: detail.definition }) } }) : null,
+          kind === 'modules' && detail ? h(PositionPermissions, { ...permissionProps, reference: selected }) : null,
           kind === 'tools' && page ? h('details', null,
             h('summary', null, '模块引用示例 · 锁定此版本'),
             h('p', { className: 'sa-muted' }, '将以下片段合并到模块定义；将 worker 替换为目标岗位，保持两处别名一致。仅引用已审查的可信程序。'),
             h('pre', { className: 'sa-code' }, assetStringify(packageToolExample(selected)))) : null,
-          detail?.scope === 'global' ? h('p', null, '全局资料库只读') : h('div', { className: 'sa-top-actions' }, assetButton('删除此版本（移入回收区）', quarantineSelected, busy || !detail))) : h('div', { className: 'sa-empty' }, '在目录中选择「查看」以读取资产详情。'),
+          detail?.scope === 'global' ? h('p', null, '全局资料库只读') : h('div', { className: 'sa-top-actions' }, assetButton('删除此版本（移入回收区）', quarantineSelected, busy || !!editor || !detail))) : h('div', { className: 'sa-empty' }, '在目录中选择「查看」以读取资产详情。'),
         page ? h('div', null, h('pre', { className: 'sa-code', style: { maxHeight: '40vh' } }, page.content),
           h('div', { className: 'sa-pager' }, assetButton('上一页', () => select(selected, Math.max(0, page.offset - 4000)), busy || page.offset === 0),
             h('span', { className: 'sa-muted' }, `${page.offset} / ${page.total} 字符`), assetButton('下一页', () => select(selected, page.nextOffset), busy || page.nextOffset === null))) : null,
         versions ? h('div', { className: 'sa-section-gap' }, h('div', { className: 'sa-card-sub' }, `版本历史 · ${versions.id}`),
-          ...(versions.versions ?? []).map(version => assetButton(`${version.id}@${version.revision}`, () => select(version), busy)),
+          kind === 'documents' ? h('p', { className: 'sa-muted' }, '先打开目标版本，再选择其他版本进行正文对比。只有最新版本可保存为新草稿。') : null,
+          ...(versions.versions ?? []).map(version => h('div', { key: version.hash, className: 'sa-top-actions' },
+            assetButton(`${version.id}@${version.revision}`, () => select(version), busy),
+            kind === 'documents' && detail && selected?.id === version.id && selected.hash !== version.hash ? assetButton(`对比 → @${selected.revision}`, () => compare(version), busy) : null)),
           ...(versions.errors ?? []).map((item, index) => h('p', { key: index, className: 'sa-muted' }, item.message ?? assetStringify(item)))) : null,
+        comparison ? h('div', null, h('strong', null, `正文差异 · − @${comparison.version.revision} → + @${selected.revision}`),
+          h('pre', { className: 'sa-code', style: { maxHeight: '45vh' } }, comparison.diff)) : null,
         selected ? h(DependencyView, { rootId, request, kind, reference: selected, onError: fail, onSelect: (nextKind, ref) => { if (nextKind === kind) select(ref); } }) : null),
       toolsOnly ? null : h('section', { className: 'sa-card', 'aria-label': '待批准草稿' },
         h('h3', { className: 'sa-card-sub' }, `待批准草稿 · ${drafts.length}`),
@@ -1035,18 +1406,20 @@ function AssetWorkspace({ rootId, request, onError, toolsOnly = false }) {
           h('div', { className: 'sa-card-right' }, assetButton('预览', () => openPreview(draft.id), busy)))),
         preview ? h('div', { className: 'sa-section-gap', 'aria-label': '草稿批准预览' },
           h('div', { className: 'sa-card-sub' }, `${saAssetKindLabel(preview.kind)} · ${preview.definition?.id ?? ''}`),
+          preview.kind === 'documents' && typeof preview.definition?.text === 'string' ? h(DocumentView, { definition: preview.definition, disabled: busy || !!editor,
+            edit: { label: '编辑文档草稿', open: () => setEditor({ draftId: preview.draftId, expectedHash: preview.contentHash, definition: preview.definition }) } }) : null,
           h('dl', { className: 'sa-kv' }, h('dt', null, '精确内容哈希'), h('dd', null, preview.contentHash)),
           h('p', { role: preview.valid ? 'status' : 'alert', className: preview.valid ? 'sa-muted' : 'sa-alert sa-alert-error' }, preview.valid ? '检查已通过，仍需人工明确批准。' : '草稿无效或存在未解析的契约，无法发布。'),
           preview.base ? h('p', { className: 'sa-muted' }, `基础版本 ${preview.base.id}@${preview.base.revision} · ${preview.base.hash} · ${preview.baseFiles?.available ? '已验证附件清单' : '附件未核实'}`) : null,
           preview.risks?.length ? h('div', { role: 'alert', className: 'sa-alert' }, '请核对敏感变更：', ...preview.risks.map(({ path, type, before, after }, i) => h('div', { key: i }, `${path} · ${{ 'text-rewritten': `原文改写（${before} → ${after} 字）`, 'authority-or-contract': '权限、审核或接口变更', 'removed-field': '字段删除', 'attachment-changed': '新增或替换附件' }[type] ?? type}`))) : null,
-          h('div', { className: 'sa-card-sub' }, '定义差异'), h('pre', { className: 'sa-code' }, assetStringify(preview.diff)),
+          h('details', { open: preview.kind !== 'documents' }, h('summary', null, '定义差异'), h('pre', { className: 'sa-code' }, assetStringify(preview.diff))),
           preview.base ? h('details', null, h('summary', null, `附件差异 · ${preview.fileDiff?.length ?? 0} 项`), h('pre', { className: 'sa-code' }, assetStringify(preview.fileDiff))) : null,
           h('div', { className: 'sa-card-sub' }, '文件 · 字节数与 SHA-256'), h('pre', { className: 'sa-code' }, assetStringify(preview.files)),
           h('div', { className: 'sa-card-sub' }, '检查结果'), h('pre', { className: 'sa-code' }, assetStringify(preview.checks)),
           h('div', { className: 'sa-card-sub' }, '错误与未解析引用'), h('pre', { className: 'sa-code' }, assetStringify({ errors: preview.errors, unresolvedReferences: preview.unresolvedReferences })),
           h('div', { className: 'sa-top-actions' },
-            assetButton('批准并发布', approve, busy || !preview.valid),
-            assetButton('拒绝 / 丢弃', discard, busy))) : null)));
+            assetButton('批准并发布', approve, busy || !!editor || !preview.valid),
+            assetButton('拒绝 / 丢弃', discard, busy || !!editor))) : null)));
 }
 
 
@@ -1653,14 +2026,20 @@ function TaskConversation({ rootId, taskId, request, onError, onOpenSession }) {
       gapBlock, errorBlock, note) : null);
 }
 
-function TaskDetail({ rootId, task, calls = [], deliveries = [], requests = [], request, onError, onOpenSession, onChanged, onArchive }) {
+function TaskDetail({ rootId, task, calls = [], deliveries = [], requests = [], request, onError, onOpenSession, onChanged, onArchive,
+  topics = [], preference, preferenceBusy = false }) {
   const [rawOpen, setRawOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [controlError, setControlError] = useState('');
   const [notice, setNotice] = useState('');
   const [cancelPreview, setCancelPreview] = useState(null);
+  const [mergeTarget, setMergeTarget] = useState('');
   if (!task) return h('div', { className: 'sa-empty' }, '请选择一个用户任务。');
   const taskId = task.id;
+  const topicId = task.topicId || taskId;
+  const topic = topics.find(item => item.id === topicId);
+  const destinations = topics.filter(item => item.id !== topicId && item.id !== taskId && !item.provisional);
+  const target = destinations.find(item => item.id === mergeTarget);
   const archived = task.state === 'archived';
   const cancelled = taskCancelled(task);
   const paused = taskPaused(task);
@@ -1722,7 +2101,8 @@ function TaskDetail({ rootId, task, calls = [], deliveries = [], requests = [], 
         h('h2', { className: 'sa-detail-title' }, label),
         h('div', { className: 'sa-detail-meta' },
           StatusPill({ tone: meta.tone, label: meta.label }),
-          archived ? h('span', { className: 'sa-conv-tag' }, '已归档') : null,
+          archived ? h('span', { className: 'sa-conv-tag' }, '只读') : task.memory === 'cold' ? h('span', { className: 'sa-conv-tag' }, '休眠') : null,
+          task.pinned ? h('span', { className: 'sa-conv-tag' }, '已固定') : null,
           h('span', null, `任务 ${shortId(task.id)}`),
           h('span', null, `创建 ${tdTime(task.createdAt)}`),
           task.provisional ? h('span', { className: 'sa-conv-tag' }, '待派发') : null,
@@ -1734,10 +2114,20 @@ function TaskDetail({ rootId, task, calls = [], deliveries = [], requests = [], 
         !archived ? h('div', { className: 'sa-detail-note' },
           cancelled ? '任务已中止；在途调用需要单独处理，之后可归档。'
             : paused ? `已暂停：不再发起新调用/查询/实例；在途调用继续，未启动的排队调用已挂起${held ? `（${held} 个）` : ''}。`
+              : phase === 'confirm' ? '手动确认会接受尚未验收的输出并归档此项工作。休眠不会自动验收。'
               : '暂停只阻止新派发；在途调用会继续，未启动的排队调用会挂起。') : null,
         controlError ? h('p', { className: 'sa-control-error', role: 'alert' }, controlError) : null,
         notice ? h('p', { className: 'sa-control-notice', role: 'status' }, notice) : null,
-        cancelPreview ? h('section', { className: 'sa-control-preview', 'aria-label': '中止任务预览' },
+        topic ? h('div', { className: 'sa-muted' }, `话题：${topic.label}`) : null,
+        !archived && !task.provisional && preference ? h('div', { className: 'sa-workbench-toolbar sa-section-gap' },
+          tdButton(task.pinned ? '取消固定' : '固定', () => preference(taskId, { pinned: !task.pinned }), busy || preferenceBusy),
+          topicId !== taskId || topic?.count > 1 ? tdButton('拆为独立话题', () => preference(taskId, { topicId: taskId }), busy || preferenceBusy) : null,
+          destinations.length ? h('select', { 'aria-label': '选择要并入的话题', value: target?.id ?? '', disabled: busy || preferenceBusy,
+            onChange: event => setMergeTarget(event.target.value) },
+            h('option', { value: '' }, '选择要并入的话题…'),
+            destinations.map(item => h('option', { key: item.id, value: item.id }, `${item.label.slice(0, 60)} · ${shortId(item.id)}`))) : null,
+          destinations.length ? tdButton('并入话题', () => preference(taskId, { topicId: target.id }), busy || preferenceBusy || !target) : null) : null,
+        !archived && cancelPreview ? h('section', { className: 'sa-control-preview', 'aria-label': '中止任务预览' },
           h('h4', null, '中止任务预览 · 人工确认'),
           h('p', null, `未启动排队调用：${cancelPreview.cancelable?.length ?? 0} 个；共享保留：${cancelPreview.shared?.length ?? 0} 个；在途调用（不会自动取消）：${cancelPreview.inFlight?.length ?? 0} 个。`),
           h('p', null, '中止只停止新派发并取消未启动的排队调用；不承诺回滚外部效果，在途调用需要单独处理。'),
@@ -1751,9 +2141,9 @@ function TaskDetail({ rootId, task, calls = [], deliveries = [], requests = [], 
             tdButton('确认中止', confirmCancel, busy, 'sm warn'),
             tdButton('取消预览', () => { if (!busy) setCancelPreview(null); }, busy))) : null),
       h('div', { className: 'sa-detail-actions' },
-        !archived && !cancelled ? tdButton(paused ? '恢复任务' : '暂停任务', paused ? resume : pause, busy, paused ? 'sm primary' : 'sm warn') : null,
-        !archived && !cancelled ? tdButton('中止任务…', openCancel, busy, 'sm warn') : null,
-        !archived && archiveFromDetail && typeof onArchive === 'function' ? tdButton(archiveLabel, archive, busy, phase === 'confirm' ? 'sm primary' : 'sm') : null,
+        !archived && !cancelled ? tdButton(paused ? '恢复任务' : '暂停任务', paused ? resume : pause, busy || preferenceBusy, paused ? 'sm primary' : 'sm warn') : null,
+        !archived && !cancelled ? tdButton('中止任务…', openCancel, busy || preferenceBusy, 'sm warn') : null,
+        !archived && archiveFromDetail && typeof onArchive === 'function' ? tdButton(archiveLabel, archive, busy || preferenceBusy, 'sm') : null,
         onOpenSession ? tdButton('打开主会话', () => onOpenSession()) : null)),
     h(TaskConversation, { rootId, taskId: task.id, request, onError, onOpenSession }),
     h('section', { className: 'sa-raw-dossier', 'aria-label': '原始任务档案' },
@@ -1824,9 +2214,9 @@ function RawDetail({ detail, pageRequest, read, busy, button, json, card }) {
 
 
 const LANES = [
-  { id: 'working', title: '进行中 / 已暂停', tone: 'blue', empty: '没有进行中的任务' },
-  { id: 'confirm', title: '等待你确认', tone: 'amber', empty: '没有等待确认的任务' },
-  { id: 'cancelled', title: '已中止 · 待归档', tone: 'gray', empty: '没有已中止的任务' },
+  { id: 'attention', title: '需要处理 / 异常', tone: 'amber', empty: '暂无需要处理的工作' },
+  { id: 'working', title: '进行中', tone: 'blue', empty: '没有进行中的工作' },
+  { id: 'recent', title: '最近工作', tone: 'gray', empty: '暂无近期记录' },
 ];
 
 function PreviewPath({ path }) {
@@ -1841,20 +2231,20 @@ function PreviewPath({ path }) {
     h('span', { role: 'status' }, message));
 }
 
-/** Task-first board. Calls remain internal evidence; only the task is confirmed. */
-function TaskBoard({ activeTasks, calls, instances, state, busy, archiveTask, openDossier, button }) {
-  const renderTask = task => {
-    const phase = taskPhase(task, calls), meta = TASK_PHASES[phase] ?? TASK_PHASES.working;
-    const stats = taskSummary(task, calls), anomaly = taskHasAnomaly(task, calls);
-    const confirmable = taskConfirmable(task, state), archivable = taskArchivable(task, state);
-    const blockers = taskConfirmBlockers(task, state), paused = taskPaused(task), cancelled = taskCancelled(task);
-    const label = taskLabel(task, calls);
+/** Only display is grouped. All actions address an individual task. */
+function TaskBoard({ activeTasks, calls, instances, state, busy, archiveTask, openDossier, button, preference,
+  workspace = taskWorkspace(activeTasks, calls), showHistory, toggleHistory, historyQuery = '', onQuery, limit = 20, onMore }) {
+  const renderTask = ({ task, phase, anomaly, own, label, time }) => {
+    const meta = TASK_PHASES[phase] ?? TASK_PHASES.working;
+    const stats = taskSummary(task, own), snapshot = { ...state, calls: own };
+    const confirmable = taskConfirmable(task, snapshot), archivable = taskArchivable(task, snapshot);
+    const paused = taskPaused(task), cancelled = taskCancelled(task);
     const taskIds = new Set(task.callIds ?? []);
     const unresolved = state.paused && (state.deliveries ?? []).some(d => taskIds.has(d.callId) && ['sent', 'unconfirmed'].includes(d.state));
     const retrying = !state.paused && (state.issues ?? []).some(i => i.kind === 'retry' && taskIds.has(i.callId));
     const held = !cancelled && !paused && stats.running + stats.queued > 0 && state.paused;
     let report, preview;
-    for (const call of calls) {
+    for (const call of own) {
       if (call.parentCallId || !taskIds.has(call.id) || !call.delivery) continue;
       const candidate = call.delivery.preview;
       if (candidate && (!preview || candidate.at >= preview.at)) preview = candidate;
@@ -1871,23 +2261,22 @@ function TaskBoard({ activeTasks, calls, instances, state, busy, archiveTask, op
       h('div', { className: 'sa-task-card-head' },
         StatusPill(held ? { tone: 'amber', label: unresolved ? '结果待核实' : '等待团队恢复' }
           : retrying && !paused && !cancelled ? { tone: 'amber', label: '模型重试中' } : { tone: meta.tone, label: meta.label }),
-        anomaly ? StatusPill({ tone: 'red', label: '内部异常' }) : null,
-        task.provisional ? StatusPill({ tone: 'gray', label: '待派发' }) : null,
+        anomaly ? StatusPill({ tone: 'red', label: '内部异常' }) : task.attention && !paused ? StatusPill({ tone: 'amber', label: '需关注' }) : null,
+        task.pinned ? StatusPill({ tone: 'violet', label: '已固定' }) : null,
         h('span', { className: 'sa-task-id sa-mono', title: task.id }, shortId(task.id))),
       h('div', { className: 'sa-task-title', title: label || '' }, label || (task.provisional ? '新任务（尚未派发）' : '任务（无模块调用）')),
       h('div', { className: 'sa-task-meta' },
-        h('span', null, `${stats.total} 次内部调用`),
+        time ? h('span', null, new Date(time).toLocaleString()) : null,
+        stats.total ? h('span', null, `${stats.total} 次内部调用`) : null,
         stats.queued ? h('span', null, `${stats.queued} 排队`) : null,
         stats.running ? h('span', null, `${stats.running} 未结束`) : null,
         stats.succeeded ? h('span', null, `${stats.succeeded} 成功`) : null,
         stats.failed ? h('span', null, `${stats.failed} 异常`) : null,
-        stats.awaiting ? h('span', null, `${stats.awaiting} 份输出待接受`) : null,
         teams.length ? h('span', null, `团队：${teams.join('、')}`) : null),
       held ? h('div', { className: 'sa-task-note' }, unresolved ? '请先核对已有成果，再到顶部「待处理事项」决定下一步。' : '团队已暂停调度，请查看顶部待处理事项。') : null,
       paused ? h('div', { className: 'sa-task-note' }, `已暂停：在途调用可能继续，${(task.heldCallIds ?? []).length} 个排队调用挂起。`) : null,
       cancelled ? h('div', { className: 'sa-task-note' }, '已中止：在途调用需要单独处理，收敛后可归档。') : null,
-      phase === 'confirm' && !confirmable ? h('div', { className: 'sa-task-note' }, `等待内部收敛：${blockers.join('；') || '服务端仍有未落定记录，归档时会说明'}`) : null,
-      anomaly ? h('div', { className: 'sa-task-note' }, '内部调用有失败或拒绝；确认前建议先查看任务详情。') : null,
+      anomaly ? h('div', { className: 'sa-task-note' }, '调用失败、被拒绝或结果不确定，请查看详情。') : null,
       preview ? h('div', { className: 'sa-preview', style: { marginTop: 6, overflowWrap: 'anywhere', fontSize: 12, lineHeight: 1.5 } },
         h('strong', null, `阶段预览 ${preview.version}（非定稿）`), ` · ${preview.summary}`,
         h(PreviewPath, { key: preview.path, path: preview.path }),
@@ -1897,26 +2286,57 @@ function TaskBoard({ activeTasks, calls, instances, state, busy, archiveTask, op
       delivery?.verificationGap ? h('div', { className: 'sa-task-note' }, `核验说明：${delivery.verificationGap}`) : null,
       delivery?.nextAction ? h('div', { className: 'sa-task-meta' }, `后续建议（非授权）：${delivery.nextAction}`) : null,
       h('div', { className: 'sa-task-actions', onClick: event => event.stopPropagation(), onKeyDown: event => event.stopPropagation() },
-        confirmable ? button('确认完成', () => archiveTask(task.id), busy, 'primary')
-          : phase === 'confirm' ? button('确认完成', () => archiveTask(task.id), true, 'sm')
-            : (paused || cancelled) && archivable ? button(cancelled ? '归档已中止任务' : '归档任务', () => archiveTask(task.id), busy, 'sm') : null,
-        button('任务详情', openTask, busy, 'sm')));
+        button('任务详情', openTask, busy, 'sm'),
+        preference && !task.provisional ? button(task.pinned ? '取消固定' : '固定', () => preference(task.id, { pinned: !task.pinned }), busy, 'sm') : null,
+        confirmable ? button('验收并归档（可选）', () => archiveTask(task.id), busy, 'sm')
+          : (paused || cancelled) && archivable ? button(cancelled ? '归档已中止任务' : '归档任务', () => archiveTask(task.id), busy, 'sm') : null));
   };
-  return h('div', { className: 'sa-task-board' }, ...LANES.map(lane => {
-    const list = activeTasks.filter(task => (TASK_PHASES[taskPhase(task, calls)]?.lane ?? 'working') === lane.id);
+  const renderTopic = topic => {
+    const [first, ...others] = topic.entries;
+    return h('div', { key: topic.id, className: 'sa-topic', 'data-topic': topic.id },
+      others.length || first.task.id !== topic.id ? h('div', { className: 'sa-topic-title', title: topic.label },
+        topic.label, h('span', { className: 'sa-muted' }, ` · ${topic.entries.length} 项工作`)) : null,
+      renderTask(first),
+      others.length ? h('details', { className: 'sa-topic-more' },
+        h('summary', null, `同话题另有 ${others.length} 项工作`,
+          others.some(item => item.lane === 'attention') ? '（含需关注事项）' : '',
+          others.some(item => item.lane === 'working') ? `（含 ${others.filter(item => item.lane === 'working').length} 项进行中）` : ''),
+        others.map(renderTask)) : null);
+  };
+  const board = h('div', { className: 'sa-task-board' }, ...LANES.map(lane => {
+    const list = workspace.lanes[lane.id];
     return h('section', { key: lane.id, className: 'sa-task-lane', 'data-lane': lane.id, 'aria-label': `任务分组：${lane.title}` },
       h('div', { className: 'sa-task-lane-head' },
         h('i', { className: `sa-lane-dot sa-dot-${lane.tone}`, 'aria-hidden': 'true' }),
         h('span', { className: 'sa-task-lane-title' }, lane.title),
         h('span', { className: 'sa-task-lane-count' }, String(list.length))),
-      h('div', { className: 'sa-task-lane-body' }, list.length ? list.map(renderTask) : h('div', { className: 'sa-lane-empty' }, lane.empty)));
+      h('div', { className: 'sa-task-lane-body' }, list.length ? list.map(renderTopic) : h('div', { className: 'sa-lane-empty' }, lane.empty)));
   }));
+  if (!toggleHistory) return board;
+  const results = showHistory ? searchTaskHistory(workspace, historyQuery) : [];
+  return h('div', null, h('section', { 'aria-label': '任务历史' },
+    button(showHistory ? '收起搜索' : `搜索所有工作 · 历史 ${workspace.history.length} 条`, toggleHistory, false, 'sm'),
+    showHistory ? h('div', null,
+      h('div', { className: 'sa-workbench-toolbar sa-section-gap' },
+        h('input', { type: 'search', autoFocus: true, value: historyQuery, onChange: event => onQuery(event.target.value),
+          'aria-label': '搜索所有工作', placeholder: '搜索所有工作：话题、标题、目标、成果或 ID' }),
+        h('span', { className: 'sa-muted', role: 'status' }, `${results.length} 条记录${historyQuery.trim() ? '' : ' · 默认只列休眠和归档工作'}`)),
+      results.length ? results.slice(0, limit).map(task => {
+        const { label, time } = workspace.byTask.get(task.id);
+        const status = task.state === 'archived' ? '已归档 · 只读' : task.memory === 'cold' ? '休眠' : '当前看板';
+        return h('div', { key: task.id, className: 'sa-row' },
+          h('div', { className: 'sa-row-main' },
+            h('div', { className: 'sa-row-title' }, label || task.id),
+            h('div', { className: 'sa-row-meta', title: task.id }, [status, time && new Date(time).toLocaleString(), shortId(task.id)].filter(Boolean).join(' · '))),
+          button('任务详情', () => openDossier({ taskId: task.id }), busy, 'sm'));
+      }) : h('p', { className: 'sa-muted' }, historyQuery.trim() ? '没有匹配的记录' : '暂无休眠或归档的工作'),
+      results.length > limit ? button('显示更多记录', onMore, false, 'sm') : null) : null), h('div', { className: 'sa-section-gap' }, board));
 }
 
 
 /** Instance grouping card; the parent owns per-instance rendering and actions. */
 function InstancePanel({ card, activeInstances, visibleSessions, instances, renderInstance, openSession, onRenameMember }) {
-  return card({ icon: 'network', title: '实例分组', sub: '双击成员卡打开对应会话；已退役项目组集中在末尾折叠；任务确认后，没有进行中或待确认任务的实例组会自动退役',
+  return card({ icon: 'network', title: '实例分组', sub: '双击成员卡打开对应会话。仅关联休眠或归档工作的空闲组可自动退役，无需逐条确认；已退役组在末尾折叠。',
     right: h('span', { className: 'sa-muted' }, `${activeInstances.length} 个活动实例 · ${visibleSessions.length} 个成员会话`),
     children: h('div', null,
       OrganizationTree({ instances, sessions: visibleSessions, renderInstance, openSession, onRenameMember }),
@@ -2106,6 +2526,7 @@ function ModuleView({ sessionId, session, ctx }) {
   const [dossierSelector, setDossierSelector] = useState(null);
   const [recoveryFacts, updateRecoveryFacts] = useState(null);
   const [storage, updateStorage] = useState(null), [storageJob, updateStorageJob] = useState('');
+  const [historyQuery, setHistoryQuery] = useState(''), [historyLimit, setHistoryLimit] = useState(20);
   const current = () => scope.rootId === rootId && scope.generation === generation && !scope.disposed;
   const guarded = setter => value => { if (current()) setter(value); };
   const setState = value => { if (current()) { scope.changed = false; updateState(value); } };
@@ -2123,6 +2544,7 @@ function ModuleView({ sessionId, session, ctx }) {
     setQuery(''); setCallStatus('all'); setCallMode('list'); setWorkspaceTab('runtime'); setDossierSelector(null);
     setState(null); setError(''); setDetail(null); setPageRequest(null); setBusy(false);
     setShowTaskHistory(false); setNotice(''); setRecoveryFacts(null); updateStorage(null); updateStorageJob('');
+    setHistoryQuery(''); setHistoryLimit(20);
     getLoader().load().catch(err => { if (active && err.name !== 'AbortError') setError(err.message); });
     const loader = getLoader();
     return () => { active = false; loader.cancel(); if (scope.loader === loader) { scope.loader = null; scope.disposed = true; } };
@@ -2178,6 +2600,11 @@ function ModuleView({ sessionId, session, ctx }) {
     return true;
   };
   const archiveTask = taskId => run(() => archiveTaskNow(taskId));
+  const preference = (taskId, fields) => run(async () => {
+    await scopedRequest('/task-preference', { rootId, taskId, ...fields });
+    await refresh();
+    setNotice(fields.topicId ? '已更新话题分组，任务和调用归属不变。' : fields.pinned ? '已固定工作。' : '已取消固定。');
+  });
   const inspectRecovery = () => run(async () => {
     const result = await scopedRequest('/action', { rootId, name: 'inspect_recovery', args: {} });
     const facts = result.result ?? { ok: true };
@@ -2266,9 +2693,8 @@ function ModuleView({ sessionId, session, ctx }) {
   // capacity: collapse them and keep them out of the team-instance counters.
   const activeInstances = instances.filter(instance => instance.status !== 'retired');
   const userPaused = Boolean(state?.userPaused);
-  const tasks = state?.tasks ?? [], activeTasks = tasks.filter(task => task.state === 'active'), historicalTasks = tasks.filter(task => task.state !== 'active');
-  const confirmableTasks = activeTasks.filter(task => taskConfirmable(task, state));
-  const anomalousTasks = activeTasks.filter(task => taskHasAnomaly(task, calls));
+  const tasks = state?.tasks ?? [], workspace = taskWorkspace(tasks, calls);
+  const { visible: activeTasks, history: historicalTasks, lanes, anomalies } = workspace;
   const workDisabled = paused || state?.enabled !== true;
   const newWorkDisabled = workDisabled || userPaused;
   const toggleUserPause = () => run(async () => {
@@ -2290,10 +2716,10 @@ function ModuleView({ sessionId, session, ctx }) {
     const instanceCallIds = new Set(calls.filter(call => call.instanceId === instance.id).map(call => call.id));
     const instanceTasks = tasks.filter(task => (task.instanceIds ?? []).includes(instance.id)
       || (task.callIds ?? []).some(id => instanceCallIds.has(id)));
-    const activeInstanceTasks = instanceTasks.filter(task => task.state === 'active');
-    const archivedInstanceTasks = instanceTasks.filter(task => task.state !== 'active');
+    const activeInstanceTasks = instanceTasks.filter(task => workspace.byTask.get(task.id).lane !== 'history');
+    const archivedInstanceTasks = instanceTasks.filter(task => workspace.byTask.get(task.id).lane === 'history');
     const orderedInstanceTasks = [...activeInstanceTasks, ...archivedInstanceTasks];
-    const taskLabels = orderedInstanceTasks.map(task => `${task.state === 'archived' ? '已归档 · ' : taskCancelled(task) ? '已中止 · ' : taskPaused(task) ? '已暂停 · ' : ''}${taskLabel(task, calls) || shortId(task.id)}`);
+    const taskLabels = orderedInstanceTasks.map(task => `${task.state === 'archived' ? '已归档 · ' : task.memory === 'cold' ? '休眠 · ' : taskCancelled(task) ? '已中止 · ' : taskPaused(task) ? '已暂停 · ' : ''}${workspace.byTask.get(task.id).label || shortId(task.id)}`);
     const taskText = taskLabels.length ? `${taskLabels.slice(0, 2).join('、')}${taskLabels.length > 2 ? ` 等 ${taskLabels.length} 个` : ''}` : '尚未关联任务';
     const group = instance.ownerGroupId && instance.ownerGroupId !== rootId ? instances.find(value => value.id === instance.ownerGroupId) : null;
     const groupText = !instance.ownerGroupId || instance.ownerGroupId === rootId ? '根项目组' : `项目组：${group?.alias ?? shortId(instance.ownerGroupId)}`;
@@ -2303,15 +2729,13 @@ function ModuleView({ sessionId, session, ctx }) {
         h('span', { className: 'sa-instance-name', title: instance.alias || instance.id }, instance.alias || instance.id),
         StatusPill({ tone: instanceTone(instance.status), label: saInstanceStatusLabel(instance.status) }),
         queuedIds.length ? StatusPill({ tone: 'violet', label: `排队 ${queuedIds.length}` }) : null,
-        instance.contextPressure?.over ? StatusPill({ tone: 'amber', label: ['事件量提醒', ...new Set((instance.contextPressure.sessions ?? []).map(s => s.role).filter(Boolean))].join(' · ') }) : null,
         h('span', { className: 'sa-instance-id sa-mono', title: instance.id }, shortId(instance.id))),
       h('div', { className: 'sa-instance-meta' },
         h('span', null, `${(instance.activeCallIds ?? []).length} 个活动调用${queuedIds.length ? ` · ${queuedIds.length} 个排队` : ''}`),
         h('span', null, '单 Supervisor · 串行'),
         h('span', null, `${members.length} 名成员${busyMembers ? ` · ${busyMembers} 执行中` : ''}`),
         retiredGroup ? h('span', null, '所属组已退役') : null,
-        owned(instance, rootId) ? null : h('span', null, '只读：归其他会话管理'),
-        instance.contextPressure?.over ? h('span', null, `事件数 ${instance.contextPressure.events}/${instance.contextPressure.limit}（非 Token 上限）`) : null),
+        owned(instance, rootId) ? null : h('span', null, '只读：归其他会话管理')),
       members.length ? h('div', { className: 'sa-instance-meta' },
         h('span', null, '角色上下文'), ...members.map(member => {
           const usage = member.contextUsage;
@@ -2333,7 +2757,10 @@ function ModuleView({ sessionId, session, ctx }) {
             instance.status === 'creating' ? button('重试编制', () => action('retry_instantiation', { instanceId: instance.id }), busy || newWorkDisabled || !canRetry(instance, rootId), 'sm') : null,
             button('退役', () => action('dispose_instance', { instanceId: instance.id }), busy || workDisabled || !owned(instance, rootId) || instance.status !== 'idle', 'sm')))));
   };
-  const taskBoard = TaskBoard({ activeTasks, calls, instances, state, busy, archiveTask, openDossier, button });
+  const taskBoard = TaskBoard({ workspace, calls, instances, state, busy, archiveTask, openDossier, button, preference,
+    showHistory: showTaskHistory, toggleHistory: () => setShowTaskHistory(!showTaskHistory), historyQuery, limit: historyLimit,
+    onQuery: value => { if (current()) { setHistoryQuery(value); setHistoryLimit(20); } },
+    onMore: () => { if (current()) setHistoryLimit(historyLimit + 20); } });
   // Resolve the host navigation service at click time through Cordis' safe
   // accessor: the plugin only declares `slots`, so `ctx.uiWorkspace` is not a
   // guaranteed property (and the conversation slot does not pass `ctx` at all).
@@ -2366,7 +2793,9 @@ function ModuleView({ sessionId, session, ctx }) {
     });
   };
   const resolve = item => {
-    const decision = globalThis.prompt?.('请输入对该请求的决定（若规定了可选值，请使用原值）');
+    const decision = globalThis.prompt?.(item.planRevision
+      ? `调用 ${item.assignment?.callId ?? '未知'} · 工作项 ${item.planRevision.taskId}：输入 approve 追加一次计划修订，或 reject 取消该调用。`
+      : '请输入对该请求的决定（若规定了可选值，请使用原值）');
     if (!decision?.trim()) return;
     const note = globalThis.prompt?.('回复备注（可选）', '');
     if (note === null) return;
@@ -2422,14 +2851,13 @@ function ModuleView({ sessionId, session, ctx }) {
   const heroTitle = !state.enabled ? '模块团队已禁用'
     : paused ? '团队已暂停'
       : userPaused ? '你已暂停团队'
-        : confirmableTasks.length ? `有 ${confirmableTasks.length} 个任务等待你确认`
         : openRequests.length ? `有 ${openRequests.length} 个请求等待你决定`
-          : anomalousTasks.length ? '有任务内部异常，建议查看档案'
-            : '团队处理中，暂无需操作';
+          : lanes.attention.length ? `有 ${lanes.attention.length} 个话题需要关注`
+            : lanes.working.length ? '团队处理中，暂无需操作' : '团队就绪，暂无需操作';
   const statusLine = !state.enabled ? '当前根会话已禁用，不再接收新的派发；已有记录仍可只读查看。'
     : paused ? `请查看下方待处理事项。${queuedCount} 项工作排队，恢复前不会继续派发。`
       : userPaused ? '你已暂停团队。暂停期间不派发新用户任务、新调用或新查询；在途调用会自然结束。'
-        : `运行中 · ${activeTasks.length} 个活动任务 · ${confirmableTasks.length} 个待确认 · ${activeInstances.length} 个活动实例${openRequests.length ? ` · ${openRequests.length} 个请求待处理` : ''}`;
+        : `${workspace.workingCount} 个话题进行中 · ${lanes.recent.length} 个近期话题 · ${activeInstances.length} 个活动实例${openRequests.length ? ` · ${openRequests.length} 个请求待处理` : ''}`;
   const globalPill = StatusPill({
     tone: !state.enabled ? 'gray' : paused || userPaused ? 'amber' : 'green',
     label: !state.enabled ? '已禁用' : paused ? '已暂停' : userPaused ? '已暂停（你）' : '就绪',
@@ -2459,12 +2887,12 @@ function ModuleView({ sessionId, session, ctx }) {
         : state.enabled ? h('div', { className: 'sa-hero-actions' },
           button('暂停', toggleUserPause, busy, 'warn')) : null,
     h('div', { className: 'sa-hero-stats' },
-      stat('活动任务', activeTasks.length, `${Math.max(0, activeTasks.length - confirmableTasks.length)} ${paused ? '待处理' : '处理中'} · ${confirmableTasks.length} 待确认`, activeTasks.length ? 'blue' : undefined),
-      stat('待你确认', confirmableTasks.length, confirmableTasks.length ? '含输出接受与归档' : '无', confirmableTasks.length ? 'amber' : undefined),
+      stat('进行中', workspace.workingCount, '按话题统计', workspace.workingCount ? 'blue' : undefined),
+      stat('需要关注', lanes.attention.length, '含暂停与异常话题', lanes.attention.length ? 'amber' : undefined),
       stat('团队实例', activeInstances.length, `${idleInstances} 空闲 · ${busyInstances} 占用中`, 'violet'),
       stat('待处理请求', openRequests.length, openRequests.length ? '需要你决定' : '无', openRequests.length ? 'violet' : undefined),
-      paused ? stat('执行待核实', uncertainCount, `${anomalousTasks.length} 项任务失败或被拒绝`, 'amber')
-        : stat('任务异常', anomalousTasks.length, anomalousTasks.length ? '内部调用失败 / 拒绝' : '无', anomalousTasks.length ? 'red' : undefined)));
+      paused ? stat('执行待核实', uncertainCount, `${anomalies} 项任务异常`, 'amber')
+        : stat('任务异常', anomalies, anomalies ? '失败 / 拒绝 / 结果不确定' : '无', anomalies ? 'red' : undefined)));
 
   const issuePanel = issues.length || paused ? card({ title: '待处理事项', icon: 'inbox',
     sub: resource ? '模型请求失败。请先检查模型配置和服务可用性，再核对原执行结果。' : paused ? '请核对已有成果。刷新仅检查工作记录，不会重试模型请求。' : '按责任方查看下一步；刷新可重新检查工作状态。',
@@ -2504,7 +2932,7 @@ function ModuleView({ sessionId, session, ctx }) {
           `${delivery.id}${delivery.queryId ? ` · 查询 ${delivery.queryId}` : ''}${delivery.callId ? ` · 调用 ${delivery.callId}` : ''}`,
           null))) : null)) : null;
 
-  const stalledBlock = stalled ? h('div', { className: 'sa-alert sa-alert-error', role: 'alert' }, '部分调用已有一段时间未观察到宿主活动。此警告仅供参考，不会取消工作。') : null;
+  const stalledBlock = stalled ? h('div', { className: 'sa-alert', role: 'status' }, '部分调用暂未观察到新活动。系统会再次核实，持续无响应的运行中调用可能暂停，不会自动取消或重做。') : null;
 
   const storageLabels = { stats: '刷新统计与清理预览', verify: '深度校验', migrate: '迁移历史快照', clean: '清理无引用内容' };
   const maintain = action => run(async () => {
@@ -2548,28 +2976,30 @@ function ModuleView({ sessionId, session, ctx }) {
     ].map(([id, label]) => button(label, () => {
       if (!current()) return;
       setWorkspaceTab(id);
-      if (id === 'dossier' && !dossierSelector && activeTasks[0]) setDossierSelector({ taskId: activeTasks[0].id });
+      if (id === 'dossier' && !dossierSelector && tasks.length) setDossierSelector({ taskId: (activeTasks[0] ?? historicalTasks[0]).id });
     }, false, workspaceTab === id ? 'primary' : '')));
 
   const assetsPanel = h('div', { style: workspaceTab === 'assets' ? undefined : { display: 'none' } },
-    h(AssetWorkspace, { key: rootId, rootId, request: scopedRequest, onError: message => setError(String(message)) }));
+    h(AssetWorkspace, { key: rootId, rootId, calls, request: scopedRequest, onError: message => setError(String(message)) }));
   const dossierPanel = workspaceTab === 'dossier' ? (() => {
     const selectedTask = dossierSelector?.taskId ? tasks.find(item => item.id === dossierSelector.taskId) ?? null : null;
     const selectedCall = dossierSelector?.callId ? calls.find(item => item.id === dossierSelector.callId) ?? null : null;
     const callTask = selectedCall ? tasks.find(item => (item.callIds ?? []).includes(selectedCall.id)) ?? null : null;
-    const pickerText = task => taskLabel(task, calls) || shortId(task.id);
+    const pickerText = task => workspace.byTask.get(task.id).label || shortId(task.id);
     return h('div', null,
       h('div', { className: 'sa-task-picker' },
         h('div', { className: 'sa-picker-group' },
-          h('span', { className: 'sa-picker-label' }, '活动任务'),
-          ...activeTasks.map(task => button(pickerText(task), () => openDossier({ taskId: task.id }), false,
+          h('span', { className: 'sa-picker-label' }, '当前看板'),
+          ...activeTasks.slice(0, 20).map(task => button(pickerText(task), () => openDossier({ taskId: task.id }), false,
             `sm${dossierSelector?.taskId === task.id ? ' primary' : ''}`)),
-          activeTasks.length ? null : h('span', { className: 'sa-muted' }, '暂无活动任务')),
+          activeTasks.length ? null : h('span', { className: 'sa-muted' }, '暂无近期工作')),
         historicalTasks.length ? h('div', { className: 'sa-picker-group' },
           h('span', { className: 'sa-picker-label' }, '历史任务'),
-          ...historicalTasks.slice(0, 20).map(task => button(pickerText(task), () => openDossier({ taskId: task.id }), false,
-            `sm${dossierSelector?.taskId === task.id ? ' primary' : ''}`)),
-          historicalTasks.length > 20 ? h('span', { className: 'sa-muted' }, `另有 ${historicalTasks.length - 20} 个历史任务未列出`) : null) : null,
+          ...historicalTasks.slice(0, 5).map(task => button(pickerText(task), () => openDossier({ taskId: task.id }), false,
+            `sm${dossierSelector?.taskId === task.id ? ' primary' : ''}`))) : null,
+        historicalTasks.length > 5 || activeTasks.length > 20 ? button('搜索所有工作', () => {
+          if (current()) { setShowTaskHistory(true); setWorkspaceTab('runtime'); }
+        }, false, 'sm') : null,
         calls.length ? h('details', { className: 'sa-picker-calls' },
           h('summary', null, `调用档案（${calls.length}）`),
           h('div', { className: 'sa-picker-group', style: { marginTop: '6px' } },
@@ -2577,24 +3007,18 @@ function ModuleView({ sessionId, session, ctx }) {
               `sm${dossierSelector?.callId === item.id ? ' primary' : ''}`)))) : null),
       selectedTask ? h(TaskDetail, { key: selectedTask.id, rootId, task: selectedTask, calls, deliveries: state.deliveries ?? [], requests: state.requests ?? [], request: scopedRequest,
         onOpenSession: () => openSession(rootId), onError: err => setError(err?.message ?? String(err)),
-        onChanged: () => refresh(), onArchive: archiveTaskNow })
+        onChanged: () => refresh(), onArchive: archiveTaskNow, topics: workspace.topics, preference, preferenceBusy: busy })
         : selectedCall ? h('div', null,
-          h('p', { className: 'sa-muted' }, '调用档案是只读原始记录；任务对话请在活动任务中选择所属任务。'),
+          h('p', { className: 'sa-muted' }, '调用档案是只读原始记录；选择所属任务可查看任务对话。'),
           callTask ? h('div', { className: 'sa-top-actions', style: { marginBottom: '8px' } },
             button(`查看所属任务：${pickerText(callTask)}`, () => openDossier({ taskId: callTask.id }), false, 'sm primary')) : null,
           h(TaskDossier, { rootId, request: scopedRequest, selector: { callId: selectedCall.id }, onError: err => setError(err?.message ?? String(err)) }))
           : h('p', { className: 'sa-muted' }, '选择用户任务查看只读回合对话，或从调用明细打开原始档案。'));
   })() : null;
-  const taskBoardCard = card({ icon: 'check', title: '活动用户任务',
-    sub: '人类只确认任务；call 是 slot-agents 的内部拆解，模型完成任务不等于归档。',
-    right: h('span', { className: 'sa-muted' }, `${activeTasks.length} 个活动任务 · ${confirmableTasks.length} 个待确认`),
-    children: h('div', null,
-      activeTasks.length ? taskBoard : h('div', { className: 'sa-empty' }, '暂无活动用户任务。'),
-      h('p', { className: 'sa-muted' }, '“确认完成”会接受该任务中仍在等待验收的内部输出，并从 Coordinator 上下文中移除此任务的全部内容，包括原始请求与结果。模型上下文中不保留摘要，但审计记录会保留；归档前服务端仍会校验任务状态。'),
-      historicalTasks.length ? h('div', { className: 'sa-section-gap' },
-        button(showTaskHistory ? '隐藏任务历史' : '显示任务历史', () => setShowTaskHistory(!showTaskHistory), busy, 'sm'),
-        showTaskHistory ? h('div', null, ...historicalTasks.map(task => row(taskLabel(task, calls) || task.id, `${saStatusLabel(task.state)} · ${task.id}`,
-          h('div', { className: 'sa-card-right' }, button('任务详情', () => openDossier({ taskId: task.id }), busy, 'sm'))))) : null) : null) });
+  const taskBoardCard = card({ icon: 'check', title: '任务看板',
+    sub: '已收尾的工作无需逐条确认，休眠后仍可查阅。可在任务详情中调整话题。',
+    right: h('span', { className: 'sa-muted' }, `${lanes.working.length + lanes.attention.length + lanes.recent.length} 个话题 · ${activeTasks.length} 项工作`),
+    children: taskBoard });
 
   const organizationCard = InstancePanel({ card, activeInstances, visibleSessions, instances, renderInstance, openSession, onRenameMember: renameMember });
 

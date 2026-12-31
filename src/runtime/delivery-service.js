@@ -6,14 +6,15 @@ import { clone } from '../store/canonical.js';
 import { assignmentView } from './model-projection.js';
 import { resolveResultRefs } from './result-reference.js';
 import { parallelReadView } from './parallel-read.js';
+import { resetTurnTools } from './turn-tools.js';
 
 const token = task => ({ revision: task.revision, hash: task.hash });
 
 function beginTurn(member, delivery) {
+  resetTurnTools(member);
   Object.assign(member, {
     assignment: clone(delivery.assignment), deliveryId: delivery.id,
-    busy: true, submitted: false, turnToolCalls: 0,
-    turnToolNames: [], turnToolFailures: {}, turnBlockedTools: new Set(),
+    busy: true, submitted: false,
   });
 }
 
@@ -107,6 +108,12 @@ export class DeliveryService {
       }
       beginTurn(member, delivery);
       delivery.state = 'sent'; delivery.sentAt = Date.now();
+      // A response (including a delayed approval) starts fresh silence time.
+      // Meter no model/tool work, and never block an authorized handoff on telemetry.
+      if (delivery.callId) {
+        try { root.monitor?.observe?.(root.registry.callRecord(delivery.callId), { type: 'activity' }); }
+        catch { console.warn('[slot-agents] Delivery activity timestamp unavailable'); }
+      }
       // Persist sent before Host handoff. A crash here becomes unconfirmed, not replay.
       await this.ports.save(root);
       const position = this.ports.memberSpec(root, member);

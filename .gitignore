@@ -18,7 +18,15 @@ tmp/
 # Runtime task records are workspace data, not package sources.
 /library/module/
 /library/skill/
-/library/document/
+/library/document/*
+!/library/document/slot-agents-test-brief/
+!/library/document/slot-agents-test-brief-alt/
+/library/document/slot-agents-test-brief*/*
+!/library/document/slot-agents-test-brief*/2/
+/library/document/slot-agents-test-brief*/2/*
+!/library/document/slot-agents-test-brief*/2/definition.json
+!/library/document/slot-agents-test-brief*/2/document.md
+!/library/document/slot-agents-test-brief*/2/manifest.json
 /library/tool/
 library/task-record/*
 !library/task-record/README.md

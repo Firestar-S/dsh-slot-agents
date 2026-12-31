@@ -44,6 +44,7 @@ test('native call monitor records usage and restores advisory state without stop
   monitor.observe(call, { type: 'request' });
   const warning = monitor.observe(call, { type: 'tokens', tokens: 600000 });
   assert.equal(warning.level, 'soft');
+  assert.equal(monitor.inspect([call], [])[0].advisory.level, 'ok', 'legacy spend estimates are not live warnings');
   assert.equal(monitor.forOwner('sup').taskState({ taskId: call.id }).stopped, false);
   const restored = new ModuleMonitor(structuredClone(record));
   assert.equal(restored.forOwner('sup').taskState({ taskId: call.id }).tokens, 600000);

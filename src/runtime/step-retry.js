@@ -14,7 +14,7 @@ function target(runtime, root, deliveryId) {
   check(!facts.orphanFacts.length && facts.unconfirmedDeliveries.length === 1 && facts.unconfirmedDeliveries[0].deliveryId === deliveryId,
     '存在其他未确认工作或记录已变化，请刷新并核对恢复依据。');
   const old = r.deliveries.find(d => d.id === deliveryId), a = old.assignment;
-  check(old.state === 'unconfirmed' && a?.purpose === 'execute' && !a.submissionOnly && old.payload && old.envelope,
+  check(old.state === 'unconfirmed' && a?.purpose === 'execute' && !a.submissionOnly && !a.correctionTool && old.payload && old.envelope,
     '只可重试已经停止、尚未提交结果的执行岗位步骤。');
   const call = root.registry.callRecord(old.callId);
   check(call.ownerId === root.id && ['paused','running'].includes(call.status) && !call.isolation &&
@@ -64,7 +64,8 @@ export async function retryStep(runtime, root, args, confirm, readEvidence = ret
   old.state = 'cancelled'; old.cancelledAt = Date.now(); old.supersededBy = next.id;
   if (call.status === 'paused') root.registry.transition(call.id, root.id, 'running');
   delete call.stall; delete call.stallAdvisedAt; delete call.prePauseStatus;
-  root.monitor.resetStall(call);
+  if (r.paused && root.monitor.resetRunning) root.monitor.resetRunning();
+  else root.monitor.resetStall(call);
   (r.stepRetries ??= []).push({ at: Date.now(), callId: call.id, previous: old.id, deliveryId: next.id, userConfirmed: true, version });
   r.paused = false; r.pauseReason = null; r.pauseNotice = null;
   try {

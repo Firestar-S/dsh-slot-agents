@@ -80,11 +80,13 @@ test('a Clerk that keeps failing the same probe tool is told to hand off instead
   clerk.busy = true; clerk.assignment = { purpose: 'query', queryId: 'query-probe' }; clerk.submitted = false;
   const tool = clerk.row.options.tools.find(item => item.name === 'clerk_history_read');
   const exec = { agent: clerk.row.agent, signal: new AbortController().signal, concludeTurn() {} };
-  for (let attempt = 0; attempt < 5; attempt++) {
-    await assert.rejects(tool.execute({ receiptId: 'forged', sessionId: 'session-x', seq: attempt + 1 }, exec));
-  }
-  await assert.rejects(tool.execute({ receiptId: 'forged', sessionId: 'session-x', seq: 9 }, exec), /TOOL_DISABLED/);
-  assert.equal(clerk.turnBlockedTools.has('clerk_history_read'), true);
+  const probe = seq => tool.execute({ receiptId: 'forged', sessionId: 'session-x', seq }, exec);
+  for (let seq = 1; seq <= 6; seq++) await assert.rejects(probe(seq), e => !/TOOL_DISABLED/.test(e.message));
+  for (let i = 0; i < 5; i++) await assert.rejects(probe(9), e => !/TOOL_DISABLED/.test(e.message));
+  await assert.rejects(probe(9), /TOOL_DISABLED/);
+  assert.equal(clerk.turnToolCalls, 11, 'blocked attempts do not count as executed tools');
+  await assert.rejects(probe(10), e => !/TOOL_DISABLED/.test(e.message));
+  assert.equal(clerk.turnToolCalls, 12, 'a different target remains available');
 });
 
 test('the Clerk service reads an exact addressed id without a search receipt', async () => {

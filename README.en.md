@@ -12,16 +12,17 @@ Target: DSH `0.3.0-rc.2` with Node.js `24.22.3` or later, subject to DSH’s own
 
 ```sh
 # From a downloaded release archive
-dsh plugin --profile demo add ./dsh-slot-agents-0.10.0.tgz
-
-# From npm
-dsh plugin --profile demo add dsh-slot-agents@0.10.0
+dsh plugin --profile demo add ./dsh-slot-agents-0.11.0.tgz
 
 # From a local checkout
 dsh plugin --profile demo add /absolute/path/to/dsh-slot-agents
 ```
 
 Start or restart DSH and confirm that the plugin is enabled under **Plugins**.
+
+## Working set and documents
+
+The board groups related work into topics. Settled work can sleep and idle teams can retire without accepting results. Search all work to find past tasks, pin a task to keep it on the board, or correct its topic in the detail view. The Coordinator can retrieve up to three short summaries from this root; these are context, not instructions or approvals. Markdown documents can be imported, reviewed and exported from the asset workspace or the [CLI](docs/DOCUMENTS-CLI.md).
 
 ## Optional: two independent readings
 
@@ -53,7 +54,7 @@ node scripts/seed-modules.mjs --destination-library /path/to/workspace/library
 
 ## Safety and compatibility
 
-- **Separate contexts are not separate operating systems.** Child sessions inherit permission and sandbox limits without interactive approvals. Package tools can run as the Host user, access files and networks, and inherit credentials from the environment. Review tool code before granting access.
+- **Separate contexts are not separate operating systems.** Child sessions inherit permissions by default. Agent positions can request a specific sandbox preset. Elevation requires explicit owner approval for the workspace, exact published module revision, compiled definition and position. Revoking an extra grant does not stop running processes. Package tools can run as the Host user, access files and networks, and inherit credentials from the environment. Review tool code before granting access.
 - Keep `library/task-record/` out of Git. It can contain project data and tool output. Do not edit records or remove writer locks. Stop sessions and back up data before cleanup. Uninstalling is not a cleanup procedure; cancellation does not undo external effects.
 - The declared DSH range is `^0.3.0-rc.2`, not a guarantee for every matching version. Headless commands include `/module-load`, `/module-status` and `/module-off`. Legacy workflow, employee and roster sessions are not migrated in place. Keep their records and start a new session.
 

@@ -60,9 +60,8 @@ export function operationalSummary(state = {}) {
   const exceptional = calls.filter(item => ['failed', 'uncertain', 'rejected'].includes(callPhase(item)));
   const requests = (state.requests ?? []).filter(item => canResolve(item, state.rootId, calls, state.sessions));
   const stalled = (state.supervision ?? []).filter(item => item.stall).length;
-  const pressured = (state.instances ?? []).filter(item => item.contextPressure?.over).length;
-  const anomalies = exceptional.length + stalled + pressured;
-  return { active, queued, awaiting, exceptional, requests, stalled, pressured, anomalies };
+  const anomalies = exceptional.length + stalled;
+  return { active, queued, awaiting, exceptional, requests, stalled, anomalies };
 }
 export const SESSION_STATE_TONES = Object.freeze({
   working: 'blue', draining: 'amber', queued: 'violet', ready: 'green',
@@ -76,7 +75,7 @@ export const TASK_PHASES = Object.freeze({
   waiting: { label: '排队中', tone: 'violet', lane: 'working' },
   working: { label: '进行中', tone: 'blue', lane: 'working' },
   paused: { label: '已暂停', tone: 'amber', lane: 'working' },
-  confirm: { label: '待你确认', tone: 'amber', lane: 'confirm' },
+  confirm: { label: '已收尾', tone: 'gray', lane: 'recent' },
   cancelled: { label: '已中止', tone: 'gray', lane: 'cancelled' },
   archived: { label: '已归档', tone: 'gray', lane: 'archived' },
 });
@@ -92,6 +91,7 @@ export function taskPhase(task, calls = []) {
   if (taskCancelled(task)) return 'cancelled';
   if (taskPaused(task)) return 'paused';
   const own = taskCalls(task, calls);
+  if (task.finished === false && !task.provisional && own.every(call => terminalCall(call.status))) return 'working';
   if (!own.length) return task.provisional === true ? 'queued' : 'confirm';
   if (own.every(call => call.status === 'queued')) return 'waiting';
   return own.some(call => !terminalCall(call.status)) ? 'working' : 'confirm';
@@ -143,6 +143,62 @@ export function taskLabel(task, calls = []) {
   // internal objective is the closest human-readable identity without copying
   // the user's original request into the dashboard projection.
   return own[0]?.objective ?? '';
+}
+
+// A topic groups cards for display only. Keep the original task rows unchanged:
+// a preference, archive, confirmation or detail lookup always targets one ID.
+export function taskWorkspace(tasks = [], calls = []) {
+  const byCall = new Map(calls.map(call => [call.id, call]));
+  const byTask = new Map(), topics = new Map(), history = [], visible = [];
+  const lanes = { attention: [], working: [], recent: [] };
+  let anomalies = 0;
+  for (const task of tasks) {
+    const own = (task.callIds ?? []).map(id => byCall.get(id)).filter(Boolean);
+    const phase = taskPhase(task, own), anomaly = taskHasAnomaly(task, own);
+    const attention = task.attention || anomaly || phase === 'paused';
+    const historical = task.state === 'archived' || (task.memory === 'cold' && !attention && !task.pinned && task.finished !== false);
+    const lane = historical ? 'history' : attention ? 'attention'
+      : phase === 'confirm' || (phase === 'cancelled' && task.finished !== false) ? 'recent' : 'working';
+    const topicId = task.topicId || task.id;
+    const entry = { task, lane, own, phase, topicId, label: taskLabel(task, own), anomaly,
+      time: task.lastActivityAt ?? task.archivedAt ?? task.createdAt ?? 0 };
+    byTask.set(task.id, entry);
+    if (!topics.has(topicId)) topics.set(topicId, { id: topicId, entries: [], time: 0, pinned: false, count: 0 });
+    const topic = topics.get(topicId);
+    topic.count++;
+    if (task.id === topicId) topic.provisional = Boolean(task.provisional);
+    topic.time = Math.max(topic.time, entry.time);
+    if (historical) history.push(task);
+    else {
+      visible.push(task);
+      topic.entries.push(entry);
+      if (task.pinned) topic.pinned = true;
+      if (anomaly) anomalies++;
+    }
+  }
+  const order = { attention: 0, working: 1, recent: 2 };
+  const sorted = [...topics.values()].sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.time - a.time);
+  for (const topic of sorted) {
+    topic.entries.sort((a, b) => order[a.lane] - order[b.lane] || Number(!!b.task.pinned) - Number(!!a.task.pinned) || b.time - a.time);
+    const first = topic.entries[0];
+    const anchor = byTask.get(topic.id);
+    topic.label = (anchor?.topicId === topic.id && anchor.label) || first?.label || topic.id;
+    if (first) lanes[first.lane].push(topic);
+  }
+  const byTime = (a, b) => byTask.get(b.id).time - byTask.get(a.id).time;
+  const workingCount = sorted.filter(topic => topic.entries.some(entry => entry.lane === 'working')).length;
+  return { byTask, topics: sorted, lanes, workingCount, anomalies, visible: visible.sort(byTime), history: history.sort(byTime) };
+}
+
+export function searchTaskHistory(workspace, text) {
+  const terms = text.trim().toLowerCase().split(/\s+/);
+  if (!terms[0]) return workspace.history;
+  return [...workspace.byTask.values()].filter(({ task, label, own, topicId }) => {
+    const content = [task.id, topicId, label, workspace.byTask.get(topicId)?.label, ...(task.callIds ?? []),
+      ...(task.instanceIds ?? []), ...own.flatMap(call => [call.objective, call.delivery?.summary, ...(call.delivery?.artifacts ?? [])])]
+      .filter(Boolean).join('\n').toLowerCase();
+    return terms.every(term => content.includes(term));
+  }).sort((a, b) => b.time - a.time).map(entry => entry.task);
 }
 export function instanceTone(status) {
   if (status === 'busy') return 'blue';

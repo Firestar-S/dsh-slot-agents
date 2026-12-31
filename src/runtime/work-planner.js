@@ -1,7 +1,7 @@
 import { ROLE } from '../core/roles.js';
 import { normalizeDisplayName } from '../core/names.js';
 import { clone } from '../store/canonical.js';
-import { moduleLimits } from '../module/spec.js';
+import { isReadOnlyPosition, moduleLimits } from '../module/spec.js';
 import { CALL_TERMINAL } from '../core/taxonomy.js';
 import { defaultToolRegistry } from '../core/tool-registry.js';
 import { isReadOnlyToolSet } from '../module/review-policy.js';
@@ -10,6 +10,20 @@ import { workAssignments, assignmentForTask, openWorkAssignment } from './assign
 import { businessOutputs, sourceInventory } from './model-projection.js';
 
 const token = task => ({ revision: task.revision, hash: task.hash });
+
+// The exception is one extra revision for the exact work item approved by
+// the caller. Never reset the historical counter or edit the pinned module.
+function revisionLimit(call, instance, taskId) {
+  const limit = moduleLimits(instance.module).maxPlanRevisions;
+  const used = call.planRevisions ?? 0;
+  if (used < limit) return limit;
+  const grant = call.planRevisionGrant;
+  if (grant && grant.taskId === taskId && grant.atRevision === used && used === limit) return limit + 1;
+  const next = grant || used > limit
+    ? 'No further plan revision grants; submit_request with type clarification for a decision to stop or replace this call.'
+    : "Ask the owner via submit_request({type:'plan-revision-budget',reason:...}) for one more revision.";
+  throw new Error(`Plan revision budget exhausted (${used}/${limit + (grant ? 1 : 0)}). ${next}`);
+}
 // A work order is delivered verbatim (`steps` + `data`). Warn when it grows
 // large, fail closed long before it can dominate the executor's context.
 const WORK_ORDER_WARN = 32 * 1024;
@@ -49,10 +63,8 @@ export class WorkPlanner {
     const assignment = assignmentForTask(call, taskId);
     if (!assignment || assignment.operation !== 'work') throw new Error(`input.replacingTaskId must name a work assignment of this call: ${taskId}`);
     if (assignment.status !== 'awaiting-work') throw new Error(`input.replacingTaskId must name a result awaiting acceptance (${taskId} is ${assignment.status})`);
-    const limits = moduleLimits(instance.module), revisions = call.planRevisions ?? 0;
-    if (revisions >= limits.maxPlanRevisions) {
-      throw new Error(`Plan revision budget exhausted (${revisions}/${limits.maxPlanRevisions}); accept_work the pending result or submit_request({type:'review-deadlock'}) to escalate`);
-    }
+    revisionLimit(call, instance, taskId);
+    const revisions = call.planRevisions ?? 0;
     const reason = 'Supervisor discarded the unaccepted result and replanned';
     await root.ledger.supersedeTask(taskId, token(root.ledger.getTask(taskId)), { reason });
     this.ports.setAssignmentStatus(root, call, assignment, 'superseded');
@@ -96,11 +108,6 @@ export class WorkPlanner {
     const open = openWorkAssignment(call);
     if (open && !(replacing && open.taskId === replacing)) throw new Error('A work assignment is already planned or active; finish or reject it before planning another');
     if (seat.busy || seat.callId || seat.assignment) throw new Error('target Agent seat is not idle');
-    // Discarding a pending result is a real state change, not a flag that merely skips a
-    // check: the round is superseded in the ledger and consumes one plan-revision round,
-    // exactly like revise_work. Otherwise the discarded result would keep blocking
-    // submit_report forever and the "escape hatch" would only move the deadlock.
-    if (replacing) await this.ports.discardPendingWork(root, member, call, instance, replacing);
     if (!Array.isArray(input.steps) || !input.steps.length) throw new Error('work assignment requires input.steps');
     if (input.steps.some(step => typeof step === 'string' ? !step.trim() : (typeof step !== 'object' || step === null || Array.isArray(step)))) {
       throw new Error('work assignment input.steps must be nonempty strings or objects');
@@ -139,7 +146,8 @@ export class WorkPlanner {
     const executionTools = this.ports.capabilityToolCeiling(root, seat, call);
     // Package scripts cannot attest to their own side effects. Never sign them
     // into a read-only work order or grant a read-only policy approval for one.
-    const scripts = call.readOnly ? [] : (seat.packageTools ?? []).map(tool => tool.name);
+    const readOnly = isReadOnlyPosition(instance.module.positions[position] ?? candidate.capability, call.readOnly);
+    const scripts = readOnly ? [] : (seat.packageTools ?? []).map(tool => tool.name);
     executionTools.push(...scripts);
     // A seat with no file tools must not be planned to read files: catch the
     // most common unexecutable plan here, before a Reviewer or the worker has
@@ -148,6 +156,9 @@ export class WorkPlanner {
     if (!executionTools.length && input.steps.some(mentionsNativeTool)) {
       throw new Error('This Agent position has no file tools; the work order must be a text-only deliverable. Remove read/glob/grep/bash/write/edit instructions or target a seat that declares them.');
     }
+    // A malformed replacement must not spend the one approved exception or
+    // supersede a usable pending result before the work order is checked.
+    if (replacing) await this.ports.discardPendingWork(root, member, call, instance, replacing);
     const work = await this.ports.task(root, member.id, ROLE.Agent, input.objective ?? call.objective, {
       operation: 'execute', instanceId: instance.id, callId: call.id, position, steps: input.steps, data, ...inventory,
       scope: args.scope ?? 'final', subgoal: args.subgoal ?? '',
@@ -240,11 +251,8 @@ export class WorkPlanner {
     if (assignment.status !== 'awaiting-decision') throw new Error('Only a work assignment blocked on a divergence can be revised');
     if (!assignment.divergence) throw new Error('Blocked work has no divergence record to revise against');
     if (call.reviewDeadlock) throw new Error(`Review rejections exhausted (${call.reviewDeadlock.rejections}/${call.reviewDeadlock.limit}); escalate with submit_request({type:'review-deadlock'}) instead of revising`);
-    const limits = moduleLimits(instance.module);
+    const maxPlanRevisions = revisionLimit(call, instance, args.taskId);
     const revisions = call.planRevisions ?? 0;
-    if (revisions >= limits.maxPlanRevisions) {
-      throw new Error(`Plan revision budget exhausted (${revisions}/${limits.maxPlanRevisions}); call submit_request({type:'review-deadlock'}) to escalate`);
-    }
     const task = root.ledger.getTask(args.taskId);
     const reason = typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim() : 'Execution-time divergence';
     await root.ledger.supersedeTask(task.id, token(task), { reason });
@@ -260,9 +268,9 @@ export class WorkPlanner {
     this.ports.enqueue(root, member, { purpose: 'call', callId: call.id, instanceId: instance.id, taskId: callTask.id, ...token(callTask) }, {
       objective: call.objective,
       inputs: { revisionRequired: { taskId: task.id, reason, adjustment: args.adjustment ?? '', divergence: clone(assignment.divergence),
-        planRevisions: call.planRevisions, maxPlanRevisions: limits.maxPlanRevisions } },
+        planRevisions: call.planRevisions, maxPlanRevisions } },
       constraints: call.constraints, acceptance: call.acceptanceCriteria, outputContract: call.outputContract,
     });
-    return { taskId: task.id, status: 'superseded', planRevisions: call.planRevisions, maxPlanRevisions: limits.maxPlanRevisions };
+    return { taskId: task.id, status: 'superseded', planRevisions: call.planRevisions, maxPlanRevisions };
   }
 }

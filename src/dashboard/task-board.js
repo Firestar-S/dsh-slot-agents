@@ -1,11 +1,11 @@
 import { h, useState } from './react.js';
 import { StatusPill, shortId } from './overview.js';
-import { TASK_PHASES, taskPhase, taskSummary, taskHasAnomaly, taskConfirmable, taskArchivable, taskConfirmBlockers, taskPaused, taskCancelled, taskLabel } from './workbench-model.js';
+import { TASK_PHASES, taskSummary, taskConfirmable, taskArchivable, taskPaused, taskCancelled, taskWorkspace, searchTaskHistory } from './workbench-model.js';
 
 const LANES = [
-  { id: 'working', title: '进行中 / 已暂停', tone: 'blue', empty: '没有进行中的任务' },
-  { id: 'confirm', title: '等待你确认', tone: 'amber', empty: '没有等待确认的任务' },
-  { id: 'cancelled', title: '已中止 · 待归档', tone: 'gray', empty: '没有已中止的任务' },
+  { id: 'attention', title: '需要处理 / 异常', tone: 'amber', empty: '暂无需要处理的工作' },
+  { id: 'working', title: '进行中', tone: 'blue', empty: '没有进行中的工作' },
+  { id: 'recent', title: '最近工作', tone: 'gray', empty: '暂无近期记录' },
 ];
 
 function PreviewPath({ path }) {
@@ -20,20 +20,20 @@ function PreviewPath({ path }) {
     h('span', { role: 'status' }, message));
 }
 
-/** Task-first board. Calls remain internal evidence; only the task is confirmed. */
-export function TaskBoard({ activeTasks, calls, instances, state, busy, archiveTask, openDossier, button }) {
-  const renderTask = task => {
-    const phase = taskPhase(task, calls), meta = TASK_PHASES[phase] ?? TASK_PHASES.working;
-    const stats = taskSummary(task, calls), anomaly = taskHasAnomaly(task, calls);
-    const confirmable = taskConfirmable(task, state), archivable = taskArchivable(task, state);
-    const blockers = taskConfirmBlockers(task, state), paused = taskPaused(task), cancelled = taskCancelled(task);
-    const label = taskLabel(task, calls);
+/** Only display is grouped. All actions address an individual task. */
+export function TaskBoard({ activeTasks, calls, instances, state, busy, archiveTask, openDossier, button, preference,
+  workspace = taskWorkspace(activeTasks, calls), showHistory, toggleHistory, historyQuery = '', onQuery, limit = 20, onMore }) {
+  const renderTask = ({ task, phase, anomaly, own, label, time }) => {
+    const meta = TASK_PHASES[phase] ?? TASK_PHASES.working;
+    const stats = taskSummary(task, own), snapshot = { ...state, calls: own };
+    const confirmable = taskConfirmable(task, snapshot), archivable = taskArchivable(task, snapshot);
+    const paused = taskPaused(task), cancelled = taskCancelled(task);
     const taskIds = new Set(task.callIds ?? []);
     const unresolved = state.paused && (state.deliveries ?? []).some(d => taskIds.has(d.callId) && ['sent', 'unconfirmed'].includes(d.state));
     const retrying = !state.paused && (state.issues ?? []).some(i => i.kind === 'retry' && taskIds.has(i.callId));
     const held = !cancelled && !paused && stats.running + stats.queued > 0 && state.paused;
     let report, preview;
-    for (const call of calls) {
+    for (const call of own) {
       if (call.parentCallId || !taskIds.has(call.id) || !call.delivery) continue;
       const candidate = call.delivery.preview;
       if (candidate && (!preview || candidate.at >= preview.at)) preview = candidate;
@@ -50,23 +50,22 @@ export function TaskBoard({ activeTasks, calls, instances, state, busy, archiveT
       h('div', { className: 'sa-task-card-head' },
         StatusPill(held ? { tone: 'amber', label: unresolved ? '结果待核实' : '等待团队恢复' }
           : retrying && !paused && !cancelled ? { tone: 'amber', label: '模型重试中' } : { tone: meta.tone, label: meta.label }),
-        anomaly ? StatusPill({ tone: 'red', label: '内部异常' }) : null,
-        task.provisional ? StatusPill({ tone: 'gray', label: '待派发' }) : null,
+        anomaly ? StatusPill({ tone: 'red', label: '内部异常' }) : task.attention && !paused ? StatusPill({ tone: 'amber', label: '需关注' }) : null,
+        task.pinned ? StatusPill({ tone: 'violet', label: '已固定' }) : null,
         h('span', { className: 'sa-task-id sa-mono', title: task.id }, shortId(task.id))),
       h('div', { className: 'sa-task-title', title: label || '' }, label || (task.provisional ? '新任务（尚未派发）' : '任务（无模块调用）')),
       h('div', { className: 'sa-task-meta' },
-        h('span', null, `${stats.total} 次内部调用`),
+        time ? h('span', null, new Date(time).toLocaleString()) : null,
+        stats.total ? h('span', null, `${stats.total} 次内部调用`) : null,
         stats.queued ? h('span', null, `${stats.queued} 排队`) : null,
         stats.running ? h('span', null, `${stats.running} 未结束`) : null,
         stats.succeeded ? h('span', null, `${stats.succeeded} 成功`) : null,
         stats.failed ? h('span', null, `${stats.failed} 异常`) : null,
-        stats.awaiting ? h('span', null, `${stats.awaiting} 份输出待接受`) : null,
         teams.length ? h('span', null, `团队：${teams.join('、')}`) : null),
       held ? h('div', { className: 'sa-task-note' }, unresolved ? '请先核对已有成果，再到顶部「待处理事项」决定下一步。' : '团队已暂停调度，请查看顶部待处理事项。') : null,
       paused ? h('div', { className: 'sa-task-note' }, `已暂停：在途调用可能继续，${(task.heldCallIds ?? []).length} 个排队调用挂起。`) : null,
       cancelled ? h('div', { className: 'sa-task-note' }, '已中止：在途调用需要单独处理，收敛后可归档。') : null,
-      phase === 'confirm' && !confirmable ? h('div', { className: 'sa-task-note' }, `等待内部收敛：${blockers.join('；') || '服务端仍有未落定记录，归档时会说明'}`) : null,
-      anomaly ? h('div', { className: 'sa-task-note' }, '内部调用有失败或拒绝；确认前建议先查看任务详情。') : null,
+      anomaly ? h('div', { className: 'sa-task-note' }, '调用失败、被拒绝或结果不确定，请查看详情。') : null,
       preview ? h('div', { className: 'sa-preview', style: { marginTop: 6, overflowWrap: 'anywhere', fontSize: 12, lineHeight: 1.5 } },
         h('strong', null, `阶段预览 ${preview.version}（非定稿）`), ` · ${preview.summary}`,
         h(PreviewPath, { key: preview.path, path: preview.path }),
@@ -76,18 +75,49 @@ export function TaskBoard({ activeTasks, calls, instances, state, busy, archiveT
       delivery?.verificationGap ? h('div', { className: 'sa-task-note' }, `核验说明：${delivery.verificationGap}`) : null,
       delivery?.nextAction ? h('div', { className: 'sa-task-meta' }, `后续建议（非授权）：${delivery.nextAction}`) : null,
       h('div', { className: 'sa-task-actions', onClick: event => event.stopPropagation(), onKeyDown: event => event.stopPropagation() },
-        confirmable ? button('确认完成', () => archiveTask(task.id), busy, 'primary')
-          : phase === 'confirm' ? button('确认完成', () => archiveTask(task.id), true, 'sm')
-            : (paused || cancelled) && archivable ? button(cancelled ? '归档已中止任务' : '归档任务', () => archiveTask(task.id), busy, 'sm') : null,
-        button('任务详情', openTask, busy, 'sm')));
+        button('任务详情', openTask, busy, 'sm'),
+        preference && !task.provisional ? button(task.pinned ? '取消固定' : '固定', () => preference(task.id, { pinned: !task.pinned }), busy, 'sm') : null,
+        confirmable ? button('验收并归档（可选）', () => archiveTask(task.id), busy, 'sm')
+          : (paused || cancelled) && archivable ? button(cancelled ? '归档已中止任务' : '归档任务', () => archiveTask(task.id), busy, 'sm') : null));
   };
-  return h('div', { className: 'sa-task-board' }, ...LANES.map(lane => {
-    const list = activeTasks.filter(task => (TASK_PHASES[taskPhase(task, calls)]?.lane ?? 'working') === lane.id);
+  const renderTopic = topic => {
+    const [first, ...others] = topic.entries;
+    return h('div', { key: topic.id, className: 'sa-topic', 'data-topic': topic.id },
+      others.length || first.task.id !== topic.id ? h('div', { className: 'sa-topic-title', title: topic.label },
+        topic.label, h('span', { className: 'sa-muted' }, ` · ${topic.entries.length} 项工作`)) : null,
+      renderTask(first),
+      others.length ? h('details', { className: 'sa-topic-more' },
+        h('summary', null, `同话题另有 ${others.length} 项工作`,
+          others.some(item => item.lane === 'attention') ? '（含需关注事项）' : '',
+          others.some(item => item.lane === 'working') ? `（含 ${others.filter(item => item.lane === 'working').length} 项进行中）` : ''),
+        others.map(renderTask)) : null);
+  };
+  const board = h('div', { className: 'sa-task-board' }, ...LANES.map(lane => {
+    const list = workspace.lanes[lane.id];
     return h('section', { key: lane.id, className: 'sa-task-lane', 'data-lane': lane.id, 'aria-label': `任务分组：${lane.title}` },
       h('div', { className: 'sa-task-lane-head' },
         h('i', { className: `sa-lane-dot sa-dot-${lane.tone}`, 'aria-hidden': 'true' }),
         h('span', { className: 'sa-task-lane-title' }, lane.title),
         h('span', { className: 'sa-task-lane-count' }, String(list.length))),
-      h('div', { className: 'sa-task-lane-body' }, list.length ? list.map(renderTask) : h('div', { className: 'sa-lane-empty' }, lane.empty)));
+      h('div', { className: 'sa-task-lane-body' }, list.length ? list.map(renderTopic) : h('div', { className: 'sa-lane-empty' }, lane.empty)));
   }));
+  if (!toggleHistory) return board;
+  const results = showHistory ? searchTaskHistory(workspace, historyQuery) : [];
+  return h('div', null, h('section', { 'aria-label': '任务历史' },
+    button(showHistory ? '收起搜索' : `搜索所有工作 · 历史 ${workspace.history.length} 条`, toggleHistory, false, 'sm'),
+    showHistory ? h('div', null,
+      h('div', { className: 'sa-workbench-toolbar sa-section-gap' },
+        h('input', { type: 'search', autoFocus: true, value: historyQuery, onChange: event => onQuery(event.target.value),
+          'aria-label': '搜索所有工作', placeholder: '搜索所有工作：话题、标题、目标、成果或 ID' }),
+        h('span', { className: 'sa-muted', role: 'status' }, `${results.length} 条记录${historyQuery.trim() ? '' : ' · 默认只列休眠和归档工作'}`)),
+      results.length ? results.slice(0, limit).map(task => {
+        const { label, time } = workspace.byTask.get(task.id);
+        const status = task.state === 'archived' ? '已归档 · 只读' : task.memory === 'cold' ? '休眠' : '当前看板';
+        return h('div', { key: task.id, className: 'sa-row' },
+          h('div', { className: 'sa-row-main' },
+            h('div', { className: 'sa-row-title' }, label || task.id),
+            h('div', { className: 'sa-row-meta', title: task.id }, [status, time && new Date(time).toLocaleString(), shortId(task.id)].filter(Boolean).join(' · '))),
+          button('任务详情', () => openDossier({ taskId: task.id }), busy, 'sm'));
+      }) : h('p', { className: 'sa-muted' }, historyQuery.trim() ? '没有匹配的记录' : '暂无休眠或归档的工作'),
+      results.length > limit ? button('显示更多记录', onMore, false, 'sm') : null) : null), h('div', { className: 'sa-section-gap' }, board));
 }

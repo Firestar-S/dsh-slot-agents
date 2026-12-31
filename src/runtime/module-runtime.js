@@ -9,14 +9,17 @@ import { clone, canonical } from '../store/canonical.js';
 import { ROLE } from '../core/roles.js';
 import { normalizeDisplayName } from '../core/names.js';
 import { HostAdapter } from './host-adapter.js';
+import { PositionPermissions } from './position-permissions.js';
 import { waitForAgentToolDefinitions } from './agent-tools.js';
 import { compactNotice } from './model-projection.js';
 import { publishPreview } from './publish-preview.js';
 import { supervisorWire } from './supervisor-wire.js';
 import { TaskContext } from './task-context.js';
+import { refreshWorkingSet, setTaskPreference, withRecall } from './working-set.js';
 import { taskArchivePreview, archiveTask, confirmTask } from './task-archive.js';
 import { CallQueue } from './call-queue.js';
 import { DeliveryService } from './delivery-service.js';
+import { checkRepeatedAttempt, recordToolFailure, resetTurnTools } from './turn-tools.js';
 import { ClerkHistory } from './clerk-history.js';
 import { ModuleInstances } from './module-instances.js';
 import { NativeLedger } from './native-ledger.js';
@@ -30,7 +33,7 @@ import { defaultToolRegistry } from '../core/tool-registry.js';
 import { AssetLibrary } from '../module/assets.js';
 import { createExecutionPlan, projectPositionInputs } from '../module/execution-plan.js';
 import { preflightModule } from '../module/preflight.js';
-import { moduleLimits } from '../module/spec.js';
+import { isReadOnlyPosition, moduleLimits } from '../module/spec.js';
 import { ReviewService, nativeToolContracts } from './review-service.js';
 import { inspectReviewArtifact } from './review-materials.js';
 import { WorkPlanner } from './work-planner.js';
@@ -51,16 +54,12 @@ import { awaitingSupervisor, finishRoleTurn, setSubmissionOnly } from './turn-li
 import { ModuleMonitor } from './module-monitor.js';
 import { ModuleAuthoring } from '../module/authoring.js';
 import { resolveHandle } from './module-peers.js';
-import { submissionToolsFor, terminalToolFor } from './handoff-policy.js';
+import { allowsCorrectionTool, submissionToolsFor, terminalToolFor } from './handoff-policy.js';
 import { CapabilityPolicies, formatCapabilityDenial, normalizeAuthorization } from './capability-policies.js';
 
-export const MODULE_RUNTIME_VERSION = '0.10.0';
+export const MODULE_RUNTIME_VERSION = '0.11.0';
 const uid = prefix => `${prefix}-${randomUUID()}`;
 const token = task => ({ revision: task.revision, hash: task.hash });
-// A turn that keeps retrying the same failing tool makes no progress. Five
-// failures of the same probe tool in one turn is pathological; block that tool
-// for the rest of the turn and tell the role how to hand off instead.
-const MAX_TOOL_FAILURES = 5;
 // Per-turn tool budgets keep a role that keeps probing from monopolizing the
 // session. Agents are exempt: their native work is legitimately long.
 const TURN_TOOL_LIMITS = Object.freeze({ [ROLE.Clerk]: 30, [ROLE.Reviewer]: 25, [ROLE.Supervisor]: 40, [ROLE.Provisioner]: 20 });
@@ -68,8 +67,9 @@ const terminalCalls = CALL_TERMINAL;
 const taskDefinition = (target, objective, context, { constraints = [], acceptance = [] } = {}) => ({ target: { role: target }, objective, context, constraints, acceptance });
 /** Composition root and compatibility facade for serialized module operations. */
 export class ModuleRuntime {
-  constructor(ctx, { adapter, roots, library, toolRegistry = defaultToolRegistry, capabilityPolicies = new CapabilityPolicies() } = {}) {
+  constructor(ctx, { adapter, roots, library, toolRegistry = defaultToolRegistry, capabilityPolicies = new CapabilityPolicies(), positionPermissions = new PositionPermissions(ctx) } = {}) {
     this.ctx = ctx; this.rootFactory = roots;
+    this.positionPermissions = positionPermissions;
     this.toolRegistry = toolRegistry;
     this.capabilityPolicies = capabilityPolicies;
     this.capabilityPolicies.onChange = () => this.refreshCapabilityScopes();
@@ -119,6 +119,7 @@ export class ModuleRuntime {
       startCall: (...args) => this.startCall(...args),
       startEntryCall: (...args) => this.startEntryCall(...args),
       compileCapabilities: (...args) => this.compileCapabilities(...args),
+      checkPermissions: (root, instance) => this.positionPermissions.preflight(root, instance.module, instance.moduleRef),
     });
     const root = id => this.root(id);
     const serial = (id, run) => this.serial(id, run);
@@ -267,16 +268,27 @@ export class ModuleRuntime {
   install() {
     this.stopEvents = this.ctx.on('session/event', (session, event) => {
       const coordinatorRoot = this.roots.get(String(session.id));
+      // The Coordinator has no delivery to initialize its counters. A native
+      // or package operation between managed attempts also breaks the streak.
+      const member = this.members.get(String(session.id));
+      const actor = coordinatorRoot?.coordinator ?? member;
+      if (actor && event.type === 'turn/start') resetTurnTools(actor);
+      if (actor?.turnFailure && event.type === 'tool/call' && event.data?.name !== actor.turnFailure.name) actor.turnFailure = null;
       if (coordinatorRoot?.context) {
         coordinatorRoot.context.observe(event);
-        if (event.type === 'turn/end') this.background(coordinatorRoot, () => this.serial(coordinatorRoot.id, () => this.save(coordinatorRoot)));
+        if (event.type === 'turn/end') this.background(coordinatorRoot, () => this.serial(coordinatorRoot.id, async () => {
+          await this.refreshMemory(coordinatorRoot);
+          await this.save(coordinatorRoot);
+        }));
       }
-      const member = this.members.get(String(session.id));
       if (!member) return;
       const root = this.root(member.rootId), callId = member.assignment?.callId;
       root.monitor.modelWaits?.observe(member, event);
+      const toolSettled = root.monitor.executionWaits?.observe(member, event);
+      root.monitor.repeatedFailures?.observe(member, event);
       if (callId && member.busy) {
         const call = root.registry.callRecord(callId);
+        if (toolSettled) root.monitor.observe(call, { type: 'activity' });
         if (event.type === 'step/start') root.monitor.observe(call, { type: 'request' });
         if (event.type === 'assistant/message') {
           const tokens = event.data?.usage?.outputTokens ?? 0;
@@ -303,6 +315,12 @@ export class ModuleRuntime {
       }
       if (event.type === 'turn/end') this.background(root, () => this.afterTurn(member, event));
     });
+    this.stopExecutionStream = this.ctx.on('agent/assistant-stream', ({ agent, frame }) => {
+      const member = this.members.get(String(agent.id));
+      if (member?.row?.agent === agent && member.busy) {
+        this.roots.get(member.rootId)?.monitor?.executionWaits?.stream(member, frame);
+      }
+    });
     // Reviewer history reset: deferred to the start of the next turn, before the
     // model request. By then the submitting turn's assistant tool call and its
     // tool/result are both committed, so the replacement retires the whole exchange
@@ -317,6 +335,17 @@ export class ModuleRuntime {
     this.stopSecretarySteps = this.ctx.on('agent/pre-step', async (payload, next) => {
       const decision = await next();
       if (decision?.kind === 'reject') return decision;
+      const root = this.roots.get(String(payload.agent?.id));
+      if (root && root.agent === payload.agent) {
+        if (!decision?.messages?.some(message => message.source?.kind === 'user')) return decision;
+        try {
+          return await this.serial(root.id, async () => {
+            const usage = await this.contextPressure(root).catch(() => null);
+            if (await this.refreshMemory(root, { pressure: usage?.percent >= 40 })) await this.save(root);
+            return withRecall(root, decision);
+          });
+        } catch (error) { console.warn('[slot-agents] History recall unavailable', error); return decision; }
+      }
       const member = this.members.get(String(payload.agent?.id));
       if (!member?.service || member.service !== 'secretary') return decision;
       try { return await this.secretary.preStep(member, payload, decision); }
@@ -455,6 +484,7 @@ export class ModuleRuntime {
       // Reconcile teams left idle by already-archived tasks as soon as a root is
       // loaded, but only after a grace period so a just-started follow-up turn
       // cannot lose the team it intends to reuse.
+      if (restore) await this.refreshMemory(root);
       await this.groups.retireCompleted(root, { minIdleMs: 60_000 });
       await this.save(root);
       await this.kick(root);
@@ -511,7 +541,10 @@ export class ModuleRuntime {
     const explicit = member.explicitContext === true;
     const parentId = explicit && root.registry.callRecord(member.isolationCallId).parentCallId;
     const reader = parentId && root.registry.callRecord(parentId).parallelRead;
-    const nativeTools = !explicit && member.role === ROLE.Agent ? (spec?.tools?.allow ?? []).filter(name => this.toolRegistry.has(name) && !(spec.tools.deny ?? []).includes(name)) : [];
+    const nativeTools = !explicit && member.role === ROLE.Agent ? (spec?.tools?.allow ?? []).filter(name => this.toolRegistry.has(name)
+      && !(spec.tools.deny ?? []).includes(name) && (!isReadOnlyPosition(spec) || this.toolRegistry.isReadOnly(name))) : [];
+    const permission = !explicit && member.role === ROLE.Agent && spec?.permissions && spec.permissions.preset !== 'inherit'
+      ? this.positionPermissions.bind(root, root.registry.instance(member.instanceId), member.position) : null;
     const tools = this.toolsFor(root, member);
     if (explicit && root.registry.callRecord(member.isolationCallId).isolation.materials) {
       const call = root.registry.callRecord(member.isolationCallId);
@@ -529,6 +562,7 @@ export class ModuleRuntime {
     }
     return { id: member.id, role: member.role, rootAgent: root.agent, templateId: member.position,
       presetId: 'slot-agents-worker', nativeTools,
+      ...(permission ? { positionPermission: permission } : {}),
       ...(member.isolationCallId ? { requireFreshSession: true, explicitContext: explicit } : {}),
       prompt: this.isReadSupervisor(root, member) ? `${comparisonPrompt}\n${spec.context}` : reader ? readerPrompt : buildRolePrompt({
         role: member.role, memberId: member.id, rootId: root.id, instanceId: member.instanceId,
@@ -559,15 +593,17 @@ export class ModuleRuntime {
         'inspect_instance', 'inspect_call', 'inspect_assignment', 'inspect_recovery', 'recover_root'].includes(name);
     }
     if (member.role === ROLE.Coordinator) return name === 'ask_user_question' || MODULE_ROLE_TOOLS[ROLE.Coordinator].includes(name);
+    if (member.assignment?.correctionTool && !allowsCorrectionTool(member, name, exec)) return false;
     if (member.submissionOnly && !(member.submissionTools ?? submissionToolsFor(member.role)).has(name)) return false;
     if (!member.busy || member.submitted || !member.assignment) return false;
     if (this.isReadSupervisor(root, member) && !readerTools.includes(name)) return false;
     const a = member.assignment;
     if (member.isolationCallId && (a.callId !== member.isolationCallId || a.purpose !== 'call')) return false;
+    const spec = this.memberSpec(root, member);
+    const call = a.callId ? root.registry.callRecord(a.callId) : null;
+    if (isReadOnlyPosition(spec, call?.readOnly) && (member.packageTools?.some(tool => tool.name === name) ||
+      (this.toolRegistry.has(name) && !this.toolRegistry.isReadOnly(name)))) return false;
     if (a.callId) {
-      const call = root.registry.callRecord(a.callId);
-      if (call?.readOnly && (member.packageTools?.some(tool => tool.name === name) ||
-        (this.toolRegistry.has(name) && !this.toolRegistry.isReadOnly(name)))) return false;
       if (call && member.role === ROLE.Agent && this.capabilityDenial(root, member, name, exec)?.allowed === false) return false;
       if (!root.registry.instance(call.instanceId).activeCallIds.includes(call.id) || !['validating', 'running', 'waiting-request', 'paused'].includes(call.status)) return false;
       if (call.status === 'paused' && !['submit_result', 'submit_report', 'submit_request', 'inspect_assignment'].includes(name)) return false;
@@ -578,7 +614,6 @@ export class ModuleRuntime {
       if (['call', 'execute', 'provision'].includes(a.purpose) && (task.status !== 'running' || task.dispatch?.agentId !== member.id)) return false;
     }
     if (member.explicitContext) {
-      const call = root.registry.callRecord(a.callId);
       if (call.witnessSessionId !== member.id || call.isolation?.contextMode !== 'explicit' || !call.readOnly) return false;
       if (name !== 'material') return ['inspect_assignment', 'submit_result'].includes(name);
       const native = new Map([['list','glob'], ['read','read'], ['search','grep'], ['image','read_image']]).get(exec.arguments?.operation);
@@ -587,7 +622,7 @@ export class ModuleRuntime {
       return !!native && !!call.isolation.materials && call.status === 'running' &&
         !this.capabilityPolicies.owner(native) && this.capabilityToolCeiling(root, member, call).includes(native);
     }
-    const policy = this.memberSpec(root, member)?.tools;
+    const policy = spec?.tools;
     const native = member.role === ROLE.Agent && this.toolRegistry.has(name) && (policy?.allow ?? []).includes(name) && !(policy?.deny ?? []).includes(name);
     const packaged = member.packageTools?.some(tool => tool.name === name);
     if (native || packaged) {
@@ -607,6 +642,9 @@ export class ModuleRuntime {
   denialExplanation(root, member, name, exec = {}) {
     if (member.submitted) return `Unauthorized: TURN_ALREADY_HANDED_OFF: "${name}" was not executed because this turn already ended with a terminal handoff. Wait for the pending result (Clerk report, instance-ready or workResult) and continue in the next turn.`;
     if (root.record.paused) return `Unauthorized: ROOT_PAUSED: ${root.record.pauseReason ?? 'explicit recovery required'}`;
+    if (member.assignment?.correctionTool && !['submit_result', 'submit_request', 'inspect_assignment'].includes(name)) {
+      return 'Unauthorized: ARGUMENT_CORRECTION_ONLY: only one exact correction of the original unexecuted file operation is eligible, subject to normal permissions. Do not repeat it; submit_request if blocked.';
+    }
     if (member.submissionOnly) {
       const allowed = [...(member.submissionTools ?? submissionToolsFor(member.role))].join(', ') || 'submit_request';
       return `Unauthorized: SUBMISSION_ONLY: "${name}" is disabled during the handoff retry; this retry admits only ${allowed}. Finish the typed handoff now. A prose reply does not complete the assignment.`;
@@ -617,6 +655,7 @@ export class ModuleRuntime {
     if (member.role === ROLE.Agent && (this.toolRegistry.has(name) || member.packageTools?.some(tool => tool.name === name))) {
       const call = member.assignment.callId ? root.registry.callRecord(member.assignment.callId) : null;
       if (call?.readOnly && !this.toolRegistry.isReadOnly(name)) return `Unauthorized: READ_ONLY_CALL: "${name}" is not available in a read-only call; use only granted read-only host tools.`;
+      if (isReadOnlyPosition(this.memberSpec(root, member)) && !this.toolRegistry.isReadOnly(name)) return `Unauthorized: READ_ONLY_POSITION: "${name}" is not available to a read-only position; use only granted read-only host tools.`;
       if (call) {
         const policy = formatCapabilityDenial(this.capabilityDenial(root, member, name, exec));
         if (policy) return policy;
@@ -651,11 +690,9 @@ export class ModuleRuntime {
             root.record.handoffWarnings.push({ at: Date.now(), sessionId: member.id, tool: name, bytes: handoffBytes });
             if (root.record.handoffWarnings.length > 50) root.record.handoffWarnings.shift();
           }
-          if (member.turnBlockedTools?.has(name)) {
-            throw new Error(`TOOL_DISABLED: "${name}" failed ${MAX_TOOL_FAILURES} times in this turn. Stop retrying it; ` +
-              `finish with ${terminalToolFor(member.role)} or submit_request.`);
-          }
-          const { finish, coordinatorDispatch, handoff } = toolLifecycle(member.role, name);
+          checkRepeatedAttempt(member, name, args);
+          const lifecycle = toolLifecycle(member.role, name);
+          const { finish, coordinatorDispatch, handoff } = lifecycle;
           const turnLimit = TURN_TOOL_LIMITS[member.role];
           if (turnLimit && !finish && (member.turnToolCalls ?? 0) >= turnLimit) {
             throw new Error(`TURN_TOOL_BUDGET: ${turnLimit} tools already executed in this turn. Stop probing; ` +
@@ -672,17 +709,11 @@ export class ModuleRuntime {
           let result;
           try { result = await this.executeTool(root, member, name, clone(args), exec); }
           catch (error) {
-            if (!finish) {
-              member.turnToolFailures ??= {};
-              const failures = member.turnToolFailures[name] = (member.turnToolFailures[name] ?? 0) + 1;
-              if (failures >= MAX_TOOL_FAILURES) {
-                member.turnBlockedTools ??= new Set();
-                member.turnBlockedTools.add(name);
-              }
-            }
+            recordToolFailure(member, name, args, error, lifecycle);
             if (member.assignment?.callId) root.monitor.observe(root.registry.callRecord(member.assignment.callId), { type: 'failure', reason: String(error.message).slice(0, 500) || 'Tool failed' });
             await this.save(root); throw error;
           }
+          member.turnFailure = null;
           // Only a completed call counts as "already done". This list is the removal
           // set for the submission-only retry window: a rejected attempt that threw
           // before doing anything must not confiscate the very tool the role needs to
@@ -731,13 +762,17 @@ export class ModuleRuntime {
    * space instead of being locked out. */
   async assertRoutingAdmitted(root, taskIds = []) {
     const pressure = await this.contextPressure(root);
-    const active = root.context.active().map(task => task.id);
-    const fresh = taskIds.length === 0 || taskIds.some(id => !active.includes(id));
+    // A user message starts as an active *provisional* card. It is not proof
+    // of continuation, even if it names an instance used by an earlier task.
+    const active = new Set(root.context.state.tasks.filter(task => task.state === 'active' && !task.provisional).map(task => task.id));
+    const fresh = taskIds.length === 0 || taskIds.some(id => !active.has(id));
     if (!fresh) return pressure;
     // Hosts without a usage projection (and test adapters) cannot measure the
     // ceiling; unmeasurable pressure must not silently become a hard stop.
     if (!pressure.known) return pressure;
-    if (pressure.percent / 100 >= this.routingCeiling()) throw new Error(`Coordinator context is at ${pressure.percent}% (ceiling ${Math.round(this.routingCeiling() * 100)}%). Archive finished tasks in the Slot Agents panel before starting new work; active task continuations and archiving remain available.`);
+    const ratio = Number.isFinite(pressure.usedTokens) && pressure.usedTokens >= 0 && Number.isFinite(pressure.contextWindow) && pressure.contextWindow > 0
+      ? pressure.usedTokens / pressure.contextWindow : pressure.percent / 100;
+    if (ratio >= this.routingCeiling()) throw new Error(`Coordinator context is at ${pressure.percent}% (ceiling ${Math.round(this.routingCeiling() * 100)}%). Archive finished tasks in the Slot Agents panel before starting new work; active task continuations and archiving remain available.`);
     return pressure;
   }
   async createRole(root, { role, ownerId, instanceId, position, capability = null, callId = null, reviewerId, provisionerId, displayName = null }) {
@@ -826,11 +861,18 @@ export class ModuleRuntime {
       resolve: (type, ref) => root.library.resolve(type === 'document' ? 'documents' : type === 'skill' ? 'skills' : 'modules', ref),
     });
     const fixed = await Promise.all((spec.skills ?? []).map(async (ref, index) => ({ name: `fixed${index}`, entry: await root.library.resolve('skills', ref) })));
+    // Unlike a temporary call restriction, a read-only position never needs
+    // executable package definitions mounted. Retain the skill text only.
+    const readOnly = isReadOnlyPosition(spec);
     for (const [index, skill] of [...projection.skills, ...fixed].entries()) {
+      if (readOnly) {
+        member.skillContext.push({ name: skill.name, context: skill.entry.body.context });
+        continue;
+      }
       const material = await materializeSkill(skill.entry, { alias: `skill${index}`, authorize });
       member.packageTools.push(...material.tools); member.skillContext.push({ name: skill.name, context: material.context });
     }
-    for (const [name, tool] of Object.entries(instance.module.tools)) {
+    for (const [name, tool] of Object.entries(readOnly ? {} : instance.module.tools)) {
       if (!spec.tools.allow.includes(name) || spec.tools.deny.includes(name)) continue;
       if (tool.source !== 'library' && !instance.packageRoot) continue;
       const source = tool.source === 'library' ? await root.library.resolve('tools', tool.ref)
@@ -919,8 +961,9 @@ export class ModuleRuntime {
   capabilityToolCeiling(root, member, call) {
     if (member.role !== ROLE.Agent || !call) return [];
     const spec = this.memberSpec(root, member);
+    const readOnly = isReadOnlyPosition(spec, call.readOnly);
     const declared = (spec?.tools?.allow ?? []).filter(name => this.toolRegistry.has(name) && !(spec?.tools?.deny ?? []).includes(name)
-      && (!call.readOnly || this.toolRegistry.isReadOnly(name)));
+      && (!readOnly || this.toolRegistry.isReadOnly(name)));
     const compiled = this.compiledCapabilities(root, call);
     if (compiled.error) return [];
     if (!this.capabilityPolicies.list().length) return declared;
@@ -978,6 +1021,10 @@ export class ModuleRuntime {
       const hidden = [], eligible = [], unregistered = [];
       for (const name of spec.tools?.allow ?? []) {
         if (spec.tools?.deny?.includes(name)) { hidden.push({ tool: name, code: 'TOOL_DENIED_BY_POSITION', reason: 'The position tool deny-list wins.' }); continue; }
+        if (isReadOnlyPosition(spec) && !this.toolRegistry.isReadOnly(name)) {
+          hidden.push({ tool: name, code: 'READ_ONLY_POSITION', reason: 'The read-only position excludes scripts and Host tools with effects other than read/read-media.' });
+          continue;
+        }
         if (!this.toolRegistry.has(name)) { unregistered.push(name); continue; }
         if (readOnly && !this.toolRegistry.isReadOnly(name)) {
           hidden.push({ tool: name, code: 'LEGACY_READ_ONLY_FILTERED', reason: 'The legacy readOnly profile excludes registered tools with effects other than read/read-media.', remedy: 'Use a domain authorization profile for query-capable tools; readOnly is the offline baseline.' });
@@ -1198,6 +1245,7 @@ export class ModuleRuntime {
     const exactModuleRef = moduleRef?.format === 'slot-agents/module' ? null : moduleRef;
     const { compiled: _meta, ...definition } = prepared.compiled;
     const plan = preflightModule(prepared.compiled, this.toolRegistry);
+    this.positionPermissions.checkTree(root, prepared.compiled, exactModuleRef);
     if (plan.roles[ROLE.Coordinator]) throw new Error('Child module must have a Supervisor entry, not Coordinator. This package is a root composition: start a new Slot Agents root session instead of instantiating it as a child team.');
     if (definition.parallelRead && (member.role !== ROLE.Coordinator || root.plan.runtime.maxAgentDepth < 2))
       throw new Error('parallelRead requires a root-owned instance with depth >= 2');
@@ -1269,6 +1317,7 @@ export class ModuleRuntime {
   async retryInstantiation(root, member, instanceId) {
     const instance = root.registry.instance(instanceId, this.owner(root, member));
     if (instance.status !== 'creating') throw new Error('Only a creating instance can be retried');
+    this.positionPermissions.preflight(root, instance.module, instance.moduleRef);
     const pending = root.record.deliveries.some(delivery => DELIVERY_PENDING.has(delivery.state) &&
       (delivery.assignment?.instanceId === instance.id || delivery.assignment?.targetInstanceId === instance.id));
     if (pending) throw new Error('Instance provisioning is still pending; wait for it or abandon that delivery first');
@@ -1330,7 +1379,7 @@ export class ModuleRuntime {
     // are listed separately from the static tools.allow/native contracts.
     const seats = instanceId ? this.instanceSessions(root, instanceId).filter(seat => seat.role === ROLE.Agent) : [];
     const packageTools = position => {
-      if (readOnly) return [];
+      if (isReadOnlyPosition(module.positions[position], readOnly)) return [];
       const seen = new Map();
       for (const seat of seats) if (seat.position === position) for (const tool of seat.packageTools ?? []) {
         if (!seen.has(tool.name)) seen.set(tool.name, { name: tool.name, description: tool.description ?? '' });
@@ -1346,11 +1395,12 @@ export class ModuleRuntime {
         });
       } catch { policyUnavailable = true; }
     }
-    const visible = spec => (spec.tools?.allow ?? []).filter(name => (!readOnly || this.toolRegistry.isReadOnly(name))
+    const visible = spec => (spec.tools?.allow ?? []).filter(name => (!isReadOnlyPosition(spec, readOnly) || this.toolRegistry.isReadOnly(name))
       && (!this.capabilityPolicies.owner(name) || (!policyUnavailable && Boolean(compiled) && this.capabilityPolicies.allows(compiled, name).allowed)));
     const positions = module.positions[positionName]?.role === ROLE.Supervisor
       ? Object.entries(module.positions).map(([name, spec]) => ({
         name, role: spec.role, context: spec.context ?? '',
+        ...(spec.permissions ? { permissions: clone(spec.permissions) } : {}),
         tools: { ...clone(spec.tools), allow: visible(spec) }, consumes: clone(spec.consumes ?? []),
         produces: clone(spec.produces ?? []), outputs: clone(spec.outputs ?? {}),
         ...(spec.role === ROLE.Agent ? {
@@ -1366,6 +1416,7 @@ export class ModuleRuntime {
   supervisorRoster(root, instanceId, readOnly = false) {
     const reviewer = this.roleMember(root, instanceId, ROLE.Reviewer);
     const provisioner = this.roleMember(root, instanceId, ROLE.Provisioner);
+    const positions = root.registry.instance(instanceId).module.positions;
     return {
       reviewerId: reviewer?.id ?? null,
       provisionerId: provisioner?.id ?? null,
@@ -1379,7 +1430,7 @@ export class ModuleRuntime {
           busy: seat.busy === true || Boolean(seat.callId) || Boolean(assignment),
           callId: seat.callId ?? null,
           assignment: assignment ? { purpose: assignment.purpose ?? null, taskId: assignment.taskId ?? null, callId: assignment.callId ?? null } : null,
-          packageTools: readOnly ? [] : [...new Set((seat.packageTools ?? []).map(tool => tool.name))],
+          packageTools: isReadOnlyPosition(positions?.[seat.position] ?? seat.capability, readOnly) ? [] : [...new Set((seat.packageTools ?? []).map(tool => tool.name))],
         };
       }),
     };
@@ -1592,7 +1643,13 @@ export class ModuleRuntime {
       inspectRecovery: () => inspectRecovery({ ...root, members: this.members }, root.monitor.inspect(root.record.moduleCalls, root.record.moduleInstances)),
       recover: input => this.recoveryAdmin.apply(root, member, input),
       validateResources: compiled => this.validateResources(root, compiled),
-      admit: (run, ids) => this.admit(root, run, ids),
+      checkPermissions: (compiled, ref) => this.positionPermissions.checkTree(root, compiled, ref),
+      admit: (run, ids) => {
+        // New work follows the same links we will commit. For targeted retries
+        // and promotions use the original owners, not the latest user turn.
+        const owners = !coordinator || ids === undefined ? this.linkTargets(root, member) : ids;
+        return this.admit(root, run, owners.filter(id => root.context.task(id).state !== 'archived'));
+      },
       instantiate: input => this.instantiate(root, member, input),
       retryInstantiation: id => this.retryInstantiation(root, member, id),
       call: input => this.call(root, member, input),
@@ -1763,6 +1820,7 @@ export class ModuleRuntime {
       rootId: root.id, requests: root.record.requests, deliveries: root.record.deliveries,
       supervisorOf: id => this.roleMember(root, id, ROLE.Supervisor),
       instanceOwner: id => root.registry.instance(id).ownerId,
+      maxPlanRevisions: id => moduleLimits(root.registry.instance(id).module).maxPlanRevisions,
       ownerOf: member => this.owner(root, member),
       getMember: id => this.members.get(id),
       callRecord: id => root.registry.callRecord(id),
@@ -1794,9 +1852,8 @@ export class ModuleRuntime {
   }
   /**
    * Advisory supervision tick. Stalled running calls are paused (reversible),
-   * never cancelled and never replayed; long-lived instance context growth is
-   * reported for explicit group retirement instead of silent session surgery,
-   * because governance session ids are signed ledger actor ids.
+   * never cancelled and never replayed. Dashboard hints never trigger a tick
+   * action, a follow-up or a session history scan.
    */
   async tick(rootId) {
     const root = this.roots.get(String(rootId));
@@ -1809,12 +1866,12 @@ export class ModuleRuntime {
       return { rootId: String(rootId), skipped: 'not-live-disabled-or-paused', notified };
     }
     let needsKick = false;
-    const notices = [];
     const result = await this.serial(root.id, async () => {
       if (this.closed || this.roots.get(root.id) !== root || !root.record.enabled || root.record.paused || root.record.userPaused)
         return { rootId: root.id, skipped: 'not-live-disabled-or-paused' };
       const stalled = [], advised = [];
-      for (const item of root.monitor.inspect(root.record.moduleCalls, root.record.moduleInstances)) {
+      const check = root.monitor.watchdog ?? root.monitor.inspect;
+      for (const item of check.call(root.monitor, root.record.moduleCalls, root.record.moduleInstances)) {
         if (item.incomplete || !item.stall) continue;
         const call = root.registry.callRecord(item.callId);
         if (call.status === 'running') {
@@ -1892,40 +1949,13 @@ export class ModuleRuntime {
         this.send(root, supervisor?.role === ROLE.Supervisor ? supervisor.row : root.coordinator.row, root.id,
           { purpose: 'instance-failed', ...notice });
       }
-      const pressure = [];
-      let pressureChanged = false;
-      for (const instance of root.record.moduleInstances.filter(item => item.status !== 'retired')) {
-        const limit = moduleLimits(instance.module).maxContextEvents;
-        const samples = this.instanceSessions(root, instance.id)
-          .map(member => ({ sessionId: member.id, role: member.role, events: member.row?.agent?.session?.snapshotEvents?.()?.length }));
-        const sessions = samples.filter(entry => entry.events >= limit);
-        const previous = instance.contextPressure;
-        if (!sessions.length) {
-          // A missing Host snapshot during restore is not a recovery signal.
-          if (previous && previous.sessions?.every(old => samples.some(s => s.sessionId === old.sessionId && Number.isFinite(s.events)))) {
-            delete instance.contextPressure;
-            pressureChanged = true;
-          }
-          continue;
-        }
-        const events = Math.max(...sessions.map(entry => entry.events));
-        instance.contextPressure = { over: true, limit, events, sessions, detectedAt: previous?.detectedAt ?? Date.now() };
-        if (previous?.over) continue; // One durable edge per episode, not per event or role.
-        pressureChanged = true;
-        pressure.push({ instanceId: instance.id, events, limit });
-        // A busy team needs no action; never wake its owner to retire it.
-        if (instance.status === 'idle' && !instance.pendingCall) notices.push({ purpose: 'context-pressure', instanceId: instance.id, alias: instance.alias,
-          events, limit, note: 'Role event count is advisory, not a token limit. Check the workbench before new work if a clean context is needed. No automatic action.' });
-      }
+      if (root.agent.status === 'idle' && await this.refreshMemory(root)) await this.save(root);
       const retirement = await this.groups.retireCompleted(root);
-      if (stalled.length || advised.length || stranded.length || pressureChanged || retirement.retired.length || overdueRequests.length) await this.save(root);
+      if (stalled.length || advised.length || stranded.length || retirement.retired.length || overdueRequests.length) await this.save(root);
       needsKick ||= overdueRequests.length > 0 || ((stalled.length || stranded.length) && root.record.deliveries.some(d => d.state === 'queued'));
-      return { rootId: root.id, paused: stalled, advised, stranded, contextPressure: pressure, retired: retirement.retired, overdueRequests };
+      return { rootId: root.id, paused: stalled, advised, stranded, contextPressure: [], retired: retirement.retired, overdueRequests };
     });
     if (!this.closed && this.roots.get(root.id) === root && root.record.enabled && !root.record.paused && !root.record.userPaused) {
-      for (const notice of notices) if (root.registry.instance(notice.instanceId).status === 'idle') {
-        this.send(root, root.coordinator.row, this.roleMember(root, notice.instanceId, ROLE.Supervisor)?.id ?? root.id, notice);
-      }
       // kick takes the same serial queue; never await it from inside the tick.
       if (needsKick) await this.kick(root);
     }
@@ -1944,8 +1974,8 @@ export class ModuleRuntime {
     }));
   }
   /**
-   * Live Coordinator context pressure. Routing admits only while this is known
-   * and below the ceiling; compaction is a Host policy and is not touched here.
+   * Live Coordinator context pressure. Unknown telemetry never blocks work;
+   * compaction is a Host policy and is not touched here.
    */
   async contextPressure(root) {
     const usage = await this.adapter.contextUsage?.(root.id);
@@ -1953,6 +1983,12 @@ export class ModuleRuntime {
     return { known: true, ...usage };
   }
   routingCeiling() { return 0.5; }
+  async refreshMemory(root, options) {
+    if (!root.context?.state || !root.record.enabled || root.record.paused || root.record.userPaused) return false;
+    try { return await refreshWorkingSet(root, options); }
+    catch (error) { console.warn('[slot-agents] Working set refresh skipped', error); return false; }
+  }
+  setTaskPreference(rootId, options, actor) { return setTaskPreference(this, rootId, options, actor); }
   /**
    * Remove archived task context inside the Coordinator's next real step.
    * developer/message is a Host step event; writing it while the Coordinator is
@@ -1969,7 +2005,12 @@ export class ModuleRuntime {
     }
     const pending = () => (root.context?.state.tasks ?? []).filter(task =>
       task.state === 'archived' && task.contextClearedAt == null);
-    if (!pending().length) return { status: 'idle', cleaned: 0 };
+    const durable = new Set((root.store?.record?.taskContext?.tasks ?? []).filter(task => task.memory === 'cold' && task.summary).map(task => task.id));
+    const canCool = task => task.state === 'active' && task.memory === 'cold' && task.finished && !task.coldClearedAt &&
+      !task.pinned && !task.attention && !task.control?.pausedAt && !task.provisional && task.summary &&
+      !root.record.paused && !root.record.userPaused && root.record.enabled &&
+      durable.has(task.id);
+    if (!pending().length && !root.context?.state.tasks.some(canCool)) return { status: 'idle', cleaned: 0 };
     try {
       let cleaned = 0;
       await this.serial(root.id, async () => {
@@ -1989,6 +2030,19 @@ export class ModuleRuntime {
           task.contextClearedAt = Date.now();
           cleaned += 1;
         }
+        // One surface read and one closure check for the whole cold batch.
+        // Shared turns stay intact while even one owner still needs them.
+        if (root.context.state.tasks.some(canCool)) {
+          const query = this.ctx.sessionQuery ?? this.ctx.get?.('sessionQuery');
+          const surface = await query?.readSurface?.(String(root.agent.session.id));
+          if (Array.isArray(surface?.events)) {
+            const cold = root.context.state.tasks.filter(canCool);
+            const plan = root.context.planCold(root.agent.session, cold, surface.events);
+            if (plan.runs.length) root.context.replaceRuns(root.agent.session, plan, plan.runs.map(() => randomUUID()), surface.events, position);
+            for (const task of cold) task.coldClearedAt = Date.now();
+            cleaned += cold.length;
+          }
+        }
         if (cleaned) {
           if (root.record.taskContextCleanup !== undefined) delete root.record.taskContextCleanup;
           await this.save(root);
@@ -2007,6 +2061,7 @@ export class ModuleRuntime {
   confirmTask(rootId, options, actor) { return confirmTask(this.archivePorts, rootId, options, actor); }
   /** Human-level soft brake. It never settles, cancels or replays in-flight work. */
   async setUserPaused(root, paused) {
+    if (root.record.userPaused && !paused) root.monitor?.resetRunning?.();
     root.record.userPaused = paused === true;
     root.record.userPausedAt = root.record.userPaused ? Date.now() : null;
     await this.save(root);
@@ -2017,7 +2072,7 @@ export class ModuleRuntime {
     return { rootId: root.id, version: MODULE_RUNTIME_VERSION, enabled: root.record.enabled, paused: root.record.paused, pauseReason: root.record.pauseReason, userPaused: root.record.userPaused === true,
       tasks: clone(root.context?.state.tasks ?? []),
       supervision: root.monitor.inspect(root.record.moduleCalls, root.record.moduleInstances),
-      instances: root.record.moduleInstances.map(instance => ({ id: instance.id, alias: instance.alias, ownerId: instance.ownerId, ownerGroupId: instance.ownerGroupId, status: instance.status, activeCallIds: instance.activeCallIds, queuedCallIds: instance.queuedCallIds ?? [], ...(instance.contextPressure ? { contextPressure: instance.contextPressure } : {}) })),
+      instances: root.record.moduleInstances.map(instance => ({ id: instance.id, alias: instance.alias, ownerId: instance.ownerId, ownerGroupId: instance.ownerGroupId, status: instance.status, activeCallIds: instance.activeCallIds, queuedCallIds: instance.queuedCallIds ?? [] })),
       calls: root.record.moduleCalls.map(call => ({ id: call.id, instanceId: call.instanceId, ownerId: call.ownerId, parentCallId: call.parentCallId ?? null, objective: call.objective, status: call.status, acceptance: call.acceptance, ...(call.queuedAt ? { queuedAt: call.queuedAt } : {}), ...(call.stall ? { stall: call.stall } : {}) })),
       sessions: root.record.sessions.map(session => ({ id: session.id, role: session.role, instanceId: session.instanceId,
         ...(session.displayName ? { displayName: session.displayName } : {}) })),
@@ -2028,7 +2083,7 @@ export class ModuleRuntime {
     this.disposal = (async () => {
       for (const operation of [...this.operations]) await operation;
       for (const queue of this.queues.values()) await queue.catch(() => {});
-      this.closed = true; this.stopEvents?.(); this.stopContextResets?.(); this.stopSecretarySteps?.();
+      this.closed = true; this.stopEvents?.(); this.stopExecutionStream?.(); this.stopContextResets?.(); this.stopSecretarySteps?.();
       // Host shutdown is time-bounded. An unrelated slow or quarantined seat
       // must not strand every idle root's writer lock. Never close a root until
       // all of its own seats and coordinator have successfully drained.

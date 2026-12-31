@@ -34,7 +34,21 @@ export class TaskContext {
     const turn = this.state.turns.at(-1);
     return turn?.taskIds.includes(turn.focus) ? [turn.focus] : turn?.taskIds ?? [];
   }
-  active() { return this.state.tasks.filter(task => task.state === 'active').map(({ id, createdAt, callIds, instanceIds, control }) => ({ id, createdAt, callIds: [...callIds], instanceIds: [...instanceIds], paused: Boolean(control?.pausedAt), cancelled: Boolean(control?.cancelledAt) })); }
+  cards(state) {
+    return this.state.tasks.filter(task => task.state === state).map(task => ({
+      id: task.id, createdAt: task.createdAt, callIds: [...(task.callIds ?? [])], instanceIds: [...(task.instanceIds ?? [])],
+      paused: Boolean(task.control?.pausedAt), cancelled: Boolean(task.control?.cancelledAt),
+      memory: state === 'archived' ? 'archived' : task.memory ?? 'hot', pinned: Boolean(task.pinned),
+      topicId: task.topicId ?? task.id, lastActivityAt: task.lastActivityAt ?? task.archivedAt ?? task.createdAt,
+      title: task.summary?.title ?? '', attention: Boolean(task.attention), finished: state === 'archived' || Boolean(task.finished),
+    }));
+  }
+  active() { return this.cards('active'); }
+  history() { return this.cards('archived'); }
+  wake(task) {
+    task.memory = 'hot'; task.finished = false;
+    delete task.coldClearedAt;
+  }
   select(id) {
     const task = this.task(id);
     if (task.state !== 'active') throw new Error('Archived tasks are recalled through Clerk, not silently reactivated');
@@ -66,6 +80,7 @@ export class TaskContext {
     turn.taskIds = unique([...turn.taskIds.map(replace), id]);
     // Recovered data may still prefer ordering; every record keeps the task id.
     turn.focus = id;
+    this.wake(task);
     return { taskId: id, rebinding: previous?.id ?? null, currentTurn: turn.id };
   }
   markDispatch() {
@@ -110,7 +125,7 @@ export class TaskContext {
     const feedback = [];
     for (let i = events.length - 1; i >= 0 && feedback.length < 3; i--) {
       const event = events[i];
-      if (event.type !== 'user/message' || !owned.has(event.seq) || sourceOf(event)?.kind !== 'user' || event.surfaceOp) continue;
+      if (event.type !== 'user/message' || !owned.has(event.seq) || sourceOf(event)?.kind !== 'user' || event.surfaceOp?.op === 'replace') continue;
       const message = messageOf(event);
       if (message.role !== 'user' || typeof message.id !== 'string' || !message.id || !Array.isArray(message.content)) continue;
       const text = message.content.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('\n').trim();
@@ -135,7 +150,7 @@ export class TaskContext {
       change[field] = unique([...(change[field] ?? task[field]), id]);
     }
     return () => {
-      for (const [task, change] of changes) Object.assign(task, change);
+      for (const [task, change] of changes) { Object.assign(task, change); this.wake(task); }
     };
   }
   forCall(callId) { return this.state.tasks.filter(task => task.callIds.includes(callId)).map(task => task.id); }
@@ -145,7 +160,10 @@ export class TaskContext {
   indexMessage(id, taskIds) { if (id) this.state.messages[id] = unique([...(this.state.messages[id] ?? []), ...taskIds]); }
   observe(event) {
     if (!Number.isSafeInteger(event?.seq) || sourceOf(event)?.kind === SOURCE) return;
-    if (event.type === 'turn/start') this.state.turns.push({ id: event.data.turn, taskIds: this.state.pending.splice(0), seqs: (this.state.pendingSeqs ?? []).splice(0), ended: false });
+    if (event.type === 'turn/start') {
+      this.state.turns.push({ id: event.data.turn, taskIds: this.state.pending.splice(0), seqs: (this.state.pendingSeqs ?? []).splice(0), ended: false });
+      this.state.pendingMessages?.splice(0);
+    }
   // A plugin initialized inside a running turn saw the Host's user/message but
   // not its preceding turn/start. Bootstrap a current record for this observed
   // turn; the task/message association below fills its ownership.
@@ -155,6 +173,7 @@ export class TaskContext {
       const message = messageOf(event), source = sourceOf(event);
       let ids = (this.state.messages[message?.id] ?? []).filter(id => this.state.tasks.some(task => task.id === id && task.state === 'active'));
       if (source?.kind === 'user') {
+        if (turn && !turn.ended) turn.human = true;
         // The routing index stores an id and lifecycle state, never the user's business
         // text: copying the request here would survive archival on the model surface.
         const task = { id: `task-group-${randomUUID()}`, state: 'active', provisional: true, createdAt: event.time ?? this.now(), callIds: [], instanceIds: [] };
@@ -163,6 +182,7 @@ export class TaskContext {
         if (turn && !turn.ended) delete turn.focus;
       }
       if (ids.length) {
+        for (const id of ids) this.wake(this.task(id));
         if (turn && !turn.ended) turn.taskIds = unique([...turn.taskIds, ...ids]);
         else { this.state.pending = unique([...this.state.pending, ...ids]); this.state.pendingSeqs ??= []; this.state.pendingSeqs.push(event.seq); this.state.pendingMessages ??= []; if (message?.id) this.state.pendingMessages.push(message.id); }
       }
@@ -179,6 +199,7 @@ export class TaskContext {
         }
       }
       turn.ended = true; turn.endedAt = event.time ?? this.now();
+      if (event.data?.reason?.kind) turn.outcome = event.data.reason.kind;
     }
   }
   plan(session, taskId, nodes) {
@@ -218,6 +239,21 @@ export class TaskContext {
     const candidates = nodes.filter(node => owned.has(node.seq) && MESSAGE_TYPES.has(node.type));
     return this.planRuns(session, taskId, nodes, candidates, affected, owned);
   }
+  planCold(session, tasks, nodes) {
+    const targets = new Set(tasks.map(task => task.id));
+    const inactive = new Set(this.state.tasks.filter(task => task.state === 'archived' ||
+      task.memory === 'cold' && task.coldClearedAt && !task.pinned && task.finished).map(task => task.id));
+    const owned = new Set();
+    for (const turn of this.state.turns) {
+      if (!turn.ended || !turn.taskIds.some(id => targets.has(id)) || !turn.taskIds.every(id => targets.has(id) || inactive.has(id))) continue;
+      for (const seq of turn.seqs) owned.add(seq);
+    }
+    // Only shadow original, directly indexed events. Never follow a foreign
+    // compactor's provenance or erase a live sibling in a mixed turn.
+    const candidates = nodes.filter(node => owned.has(node.seq) && MESSAGE_TYPES.has(node.type) &&
+      (node.surfaceOp?.op !== 'replace' || sourceOf(node)?.kind === SOURCE));
+    return this.planRuns(session, null, nodes, candidates, [], []);
+  }
   planRuns(session, taskId, nodes, candidates, affected, provenance) {
     const selected = new Set(candidates.map(node => node.seq));
     const callIds = new Map(), resultIds = new Map();
@@ -229,8 +265,9 @@ export class TaskContext {
     for (const [id, seq] of callIds) if (selected.has(seq) !== selected.has(resultIds.get(id))) throw new Error('Task context tool call/result closure is incomplete');
     for (const [id, seq] of resultIds) if (selected.has(seq) && !callIds.has(id)) throw new Error('Task context contains an orphan tool result');
     const runs = [];
-    for (const node of candidates) {
-      const index = nodes.indexOf(node), current = runs.at(-1);
+    for (const [index, node] of nodes.entries()) {
+      if (!selected.has(node.seq)) continue;
+      const current = runs.at(-1);
       if (current && current.endIndex + 1 === index) { current.endIndex = index; current.seqs.push(node.seq); }
       else runs.push({ startIndex: index, endIndex: index, seqs: [node.seq] });
     }
@@ -299,7 +336,9 @@ export class TaskContext {
       { surfaceOp: { op: 'replace', startSeq: run.seqs[0], endSeq: run.seqs.at(-1) }, sourceEventSeqs: run.sources });
       const turnId = `replacement-${event.seq}`;
       if (content.length && !this.state.turns.some(turn => turn.id === turnId)) {
-        this.state.turns.push({ id: turnId, taskIds: plan.otherIds, seqs: [event.seq], ended: true });
+        // Never put a synthetic closed turn after the currently open turn.
+        const index = this.state.turns.findIndex(turn => !turn.ended);
+        this.state.turns.splice(index < 0 ? this.state.turns.length : index, 0, { id: turnId, taskIds: plan.otherIds, seqs: [event.seq], ended: true });
       }
     }
   }

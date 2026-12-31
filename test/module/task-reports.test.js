@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readTaskReports } from '../../src/dashboard/task-reports.js';
+import { readAttributedTaskHistory } from '../../src/dashboard/task-history.js';
 
 const fixture = (turns = [{ id: 1, taskIds: ['a'], seqs: [1, 2], ended: true, endedAt: 30 }]) => ({ id: 'root', agent: { session: { header: { cwd: '/workspace' } } }, context: { state: { tasks: [{ id: 'a' }, { id: 'b' }], turns } } });
 const message = (seq, type, text, kind = 'user', extras = {}) => ({ seq, type, time: seq * 10, data: { message: { source: { kind, secret: 'SOURCE_SECRET' }, content: [{ type: 'text', text }], secret: 'MESSAGE_SECRET', ...extras }, secret: 'DATA_SECRET' } });
@@ -26,6 +27,17 @@ test('single-task recorded turn exposes only trigger/reply whitelist with exact 
   assert.deepEqual(report.replies, [{ seq: 2, type: 'assistant/message', sourceKind: 'model', text: 'recorded reply', time: 20 }]);
   assert.equal(report.toolsAfterLastReply, false); assert.equal(report.toolSeen, false);
   assert.doesNotMatch(JSON.stringify(result), /SECRET|final.answer/);
+});
+
+test('automatic recall is not a user trigger or task-attributed dialogue', async () => {
+  const root = fixture([{ id: 1, taskIds: ['a'], seqs: [1, 2, 3], ended: true }]);
+  const query = host([message(1, 'user/message', 'continue'), message(2, 'user/message', 'private prior task', 'slot-agents-recall'),
+    message(3, 'assistant/message', 'reply', 'model')]);
+  const result = await readTaskReports(query, root, 'a', { maxCharactersPerEvent: 10 });
+  assert.equal(result.coverage.complete, true);
+  assert.deepEqual(result.reports[0].triggers.map(item => item.text), ['continue']);
+  const history = await readAttributedTaskHistory(query, root, 'a');
+  assert.deepEqual(history.events.map(item => item.text), ['continue', 'reply']);
 });
 
 test('mixed turns excluded; turn-based pagination retains multiple replies without guessed pairing', async () => {

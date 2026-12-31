@@ -55,6 +55,7 @@ const tools = {
     const entry = await root.library.compile(args.module);
     preflightModule(entry.compiled, root.toolRegistry);
     await ports.validateResources(entry.compiled);
+    ports.checkPermissions(entry.compiled, args.module);
     return { ok: true, module: args.module, checks: entry.compiled.compiled.typeChecks };
   } },
   suggest_wiring: { run: suggestModuleWiring },
@@ -64,11 +65,11 @@ const tools = {
   },
   retry_instantiation: {
     work: 'instance', dispatch: true, supervisorHandoff: true,
-    run: ({ ports, args }) => ports.admit(() => ports.retryInstantiation(args.instanceId)),
+    run: ({ ports, root, args }) => ports.admit(() => ports.retryInstantiation(args.instanceId), root.context.forInstance(args.instanceId)),
   },
   call_module: {
     work: 'current', dispatch: true, supervisorHandoff: true,
-    run: ({ ports, root, args }) => ports.admit(() => ports.call(args), root.context.forInstance(args.instanceId)),
+    run: ({ ports, args }) => ports.admit(() => ports.call(args)),
   },
   call_children: {
     handoff: true, limit: 16 * KiB,
@@ -179,7 +180,7 @@ export async function dispatchTool(ports, root, member, name, args, exec) {
     if (root.record.userPaused === true) {
       throw new Error('Slot agent is paused by the user; continue it before starting new tasks, calls or queries.');
     }
-    // Pause ownership and admission scope are distinct (notably call_module).
+    // A new call belongs to the current routing target, not the instance's creator.
     const taskIds = work === 'call' ? root.context.forCall(args.callId)
       : work === 'instance' ? root.context.forInstance(args.instanceId) : root.context.current();
     const blocked = taskDispatchBlocked(root, taskIds);
@@ -193,7 +194,9 @@ function listActiveTasks({ root, ports }) {
   const retiredInstances = (root.record.moduleInstances ?? [])
     .filter(item => item.status === 'retired' && item.ownerId === ports.ownerId)
     .map(item => ({ id: item.id, alias: item.alias, status: item.status }));
-  return { tasks: root.context.active().map(task => ports.taskStatus(task)), retiredInstances,
+  // Cold records remain addressable by exact taskId without bloating routing.
+  const tasks = root.context.active().filter(task => task.memory !== 'cold').map(({ title, ...task }) => ports.taskStatus(task));
+  return { tasks, retiredInstances,
     root: { paused: Boolean(root.record.paused), userPaused: Boolean(root.record.userPaused),
       pauseReason: root.record.pauseReason ?? null, dispatchAllowed: !root.record.paused && root.record.userPaused !== true } };
 }

@@ -27,7 +27,8 @@ test('approved example files pass and non-shipped records are ignored', async t 
 });
 
 test('reject unpublished assets, versions, extra files, records and local credentials', async t => {
-  const paths = ['library/module/personal/1/manifest.json', 'library/document/slot-agents-test-brief/2/definition.json',
+  const paths = ['library/module/personal/1/manifest.json', 'library/document/slot-agents-test-brief/3/definition.json',
+    'library/document/slot-agents-test-brief/2/unpublished.md',
     'library/skill/sum-check/1/bin/extra.mjs', 'library/task-record/run.json', 'src/.env.local',
     'src/nested/.npmrc', 'src/key.pem', 'src/debug.log', 'src/tmp/cache.json'];
   const { run } = await fixture(t, paths);

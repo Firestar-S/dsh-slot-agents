@@ -1,4 +1,5 @@
 import { ROLE } from '../core/roles.js';
+import { isDeepStrictEqual as equal } from 'node:util';
 
 /**
  * Typed-handoff policy for one role turn.
@@ -14,9 +15,8 @@ import { ROLE } from '../core/roles.js';
  *   A retry is safe whenever the retry window admits only handoff (and
  *   read-only) tools, regardless of which business tools the failed turn used.
  *
- * Hiding business tools makes the replayed turn incapable of repeating a
- * finished side effect, so a malformed or forgotten handoff never has to
- * freeze the whole root.
+ * Business access stays closed except for a single, proven never-dispatched
+ * file operation under the original reviewed assignment.
  */
 
 export const HANDOFF_ACTIONS = Object.freeze({
@@ -69,6 +69,29 @@ const ROLE_RETRY_TOOLS = Object.freeze({
 // if the failed turn already used it.
 const RETRY_ALWAYS_READ_ONLY = new Set(['inspect_assignment', 'inspect_call']);
 
+// A narrowly scoped correction is not a replay of the original assignment.
+// Its capability lives only on the original seat, never in a saved delivery:
+// a restart, another delivery or a request response cannot grant it again.
+const corrections = new WeakMap();
+export function armCorrection(member, delivery, { tool, args }) {
+  corrections.set(member, { deliveryId: delivery.id, tool, args });
+}
+
+export function clearCorrection(member) { corrections.delete(member); }
+
+/** Additional restriction only. All normal role, ledger and Host guards still apply. */
+export function allowsCorrectionTool(member, name, exec) {
+  if (ROLE_RETRY_TOOLS[ROLE.Agent].includes(name)) return true;
+  const grant = corrections.get(member);
+  if (!grant || member.role !== ROLE.Agent || grant.deliveryId !== member.deliveryId ||
+      grant.tool !== member.assignment?.correctionTool || name !== grant.tool ||
+      exec?.parent || typeof exec?.token !== 'symbol' || !equal(exec.arguments, grant.args)) return false;
+  // The Host mints an opaque token per execution. A repeated check of the same
+  // execution is idempotent; even concurrent calls sharing a model ID are not.
+  grant.token ??= exec.token;
+  return grant.token === exec.token;
+}
+
 export function terminalToolFor(role) {
   return ROLE_TERMINAL_TOOL[role] ?? 'submit_request';
 }
@@ -119,7 +142,7 @@ export function classifyHandoff({ role, submitted, cancelling, handoffFailure, r
   if (handoffFailure) return { outcome: HANDOFF_OUTCOMES.PROVISION_FAILED, action: HANDOFF_ACTIONS.NONE };
   if (replanning) return { outcome: HANDOFF_OUTCOMES.REPLAN, action: HANDOFF_ACTIONS.NONE };
   if (awaiting) return { outcome: HANDOFF_OUTCOMES.YIELD, action: HANDOFF_ACTIONS.YIELD, waitingFor: awaiting };
-  if (!cleanStop && !isModelFormatError(turnError)) {
+  if (!cleanStop && !isModelFormatError(turnError) && !(role === ROLE.Agent && turnError?.code === 'INVALID_TOOL_ARGUMENTS')) {
     const readOnlyRole = role === ROLE.Reviewer || role === ROLE.Clerk;
     return {
       outcome: HANDOFF_OUTCOMES.HOST_ERROR,

@@ -46,30 +46,20 @@ test('supervision tick pauses stalled running calls without cancelling or replay
   assert.equal((await h.runtime.tick('root')).paused.length, 1, 'a resumed call that stays silent is paused again');
 });
 
-test('supervision tick reports context pressure and never rewrites governance sessions', { timeout: 10000 }, async t => {
+test('idle supervision ignores legacy event warnings without scanning history or waking the owner', { timeout: 10000 }, async t => {
   const h = await harness(t), { instance } = instanceWithCall(h.root);
   h.root.registry.transition(h.root.registry.instance(instance.id).activeCallIds[0], 'root', 'failed');
   const descriptor = { id: 'sess-reviewer', role: 'Reviewer', ownerId: 'root', supervisorId: 'root', instanceId: instance.id, position: 'reviewer' };
   h.root.record.sessions.push(descriptor);
   h.runtime.members.set(descriptor.id, { ...descriptor, rootId: 'root', busy: false, submitted: false, assignment: null,
-    row: { agent: { session: { snapshotEvents: () => new Array(500).fill({}) } }, async dispose() {} } });
-  const result = await h.runtime.tick('root');
-  assert.equal(result.contextPressure.length, 1);
-  assert.equal(h.root.registry.instance(instance.id).contextPressure.over, true);
-  assert.equal(h.root.registry.instance(instance.id).contextPressure.limit, 400);
-  assert.match(h.followups.at(-1).text, /clean context/);
-  assert.equal(h.runtime.members.get('sess-reviewer').row.agent.session.snapshotEvents().length, 500, 'session is not silently pruned');
-  assert.equal(h.runtime.status('root').instances.find(item => item.id === instance.id).contextPressure.over, true);
-  // Restore the persisted shape; growth is not a new episode.
-  const live = h.root.registry.instance(instance.id);
-  live.contextPressure = JSON.parse(JSON.stringify(live.contextPressure));
-  h.runtime.members.get(descriptor.id).row.agent.session.snapshotEvents = () => new Array(600);
-  await h.runtime.tick('root');
-  assert.equal(live.contextPressure.events, 600);
-  assert.equal(h.followups.filter(item => JSON.parse(item.text).purpose === 'context-pressure').length, 1);
+    row: { agent: { session: { snapshotEvents: () => assert.fail('history scan') } }, async dispose() {} } });
+  h.root.registry.instance(instance.id).contextPressure = { over: true, events: 600, limit: 400 };
+  assert.deepEqual((await h.runtime.tick('root')).contextPressure, []);
+  assert.equal(h.runtime.status('root').instances.find(item => item.id === instance.id).contextPressure, undefined);
+  assert.equal(h.followups.filter(item => JSON.parse(item.text).purpose === 'context-pressure').length, 0);
 });
 
-test('growing event counts in a busy team update the board without waking the Coordinator', async t => {
+test('growing event counts in a busy team never change execution or wake the Coordinator', async t => {
   const h = await harness(t), { instance, call } = instanceWithCall(h.root);
   let count = 399;
   const descriptor = { id: 'busy-seat', role: 'Supervisor', ownerId: 'root', supervisorId: 'root', position: 'supervisor', instanceId: instance.id };
@@ -78,9 +68,9 @@ test('growing event counts in a busy team update the board without waking the Co
     row: { agent: { session: { snapshotEvents: () => new Array(count) } }, async dispose() {} } });
   for (count of [399, 411, 421, 436, 451, 456, 466, 473, 481, 491, 600]) {
     const result = await h.runtime.tick('root');
-    assert.equal(result.contextPressure.length, count === 411 ? 1 : 0);
+    assert.deepEqual(result.contextPressure, []);
   }
-  assert.equal(h.root.registry.instance(instance.id).contextPressure.events, 600);
+  assert.equal(h.root.registry.instance(instance.id).contextPressure, undefined);
   assert.equal(h.root.registry.callRecord(call.id).status, 'running');
   assert.equal(h.followups.filter(item => JSON.parse(item.text).purpose === 'context-pressure').length, 0);
 });

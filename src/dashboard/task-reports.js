@@ -70,6 +70,8 @@ export async function readTaskReports(query, root, taskId, { offset = 0, limit =
       if (taskReportsToolTypes.has(event.type)) { toolSeen = true; lastToolSeq = seq; continue; }
       if (!taskReportsMessageTypes.has(event.type)) continue;
       const message = event.data?.message ?? event.data;
+      const source = message?.source ?? event.data?.source;
+      if (event.type === 'user/message' && source?.kind === 'slot-agents-recall') continue;
       const content = Array.isArray(message?.content) ? message.content : [];
       const hasToolCall = event.type === 'assistant/message' && content.some(block => block?.type === 'tool-call');
       if (hasToolCall) { toolSeen = true; lastToolSeq = seq; }
@@ -77,7 +79,6 @@ export async function readTaskReports(query, root, taskId, { offset = 0, limit =
       if (truncated) fail('EVENT_TEXT_TRUNCATED', seq);
       // Tool-only assistant messages are not prose replies. No tool payload is copied.
       if (event.type === 'assistant/message' && !text) continue;
-      const source = message?.source ?? event.data?.source;
       const item = { seq, type: event.type, sourceKind: typeof source?.kind === 'string' ? source.kind : 'unknown', text, time: taskReportsScalar(event.time) };
       if (event.type === 'user/message') triggers.push(item);
       else { replies.push(item); lastReplySeq = seq; }

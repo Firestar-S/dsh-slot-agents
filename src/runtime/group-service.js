@@ -1,7 +1,26 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { clone } from '../store/canonical.js';
 import { ROLE } from '../core/roles.js';
-import { DELIVERY_PENDING } from '../core/taxonomy.js';
+import { CALL_TERMINAL, DELIVERY_PENDING } from '../core/taxonomy.js';
+
+// Cold is a retention decision, not acceptance. A pending *root* result can
+// still be accepted from the record after disposal; a child needs its caller.
+function coldCallReady(root, call, calls, committed, pending) {
+  if (!call || pending.has(call.id)) return false;
+  if (call.status === 'cancelled' && call.promotion?.callId) {
+    const original = committed.get(call.id);
+    if (original?.status !== 'cancelled' || original.promotion?.callId !== call.promotion.callId) return false;
+    const replacement = calls.get(call.promotion.callId);
+    if (replacement?.status !== 'succeeded' || replacement.instanceId !== call.promotion.instanceId) return false;
+    call = replacement;
+  }
+  if (call.status !== 'succeeded' || !call.result || pending.has(call.id) ||
+      !(call.acceptance === 'accepted' || (call.ownerId === root.id && call.acceptance === 'pending'))) return false;
+  const saved = committed.get(call.id);
+  return saved?.status === 'succeeded' && saved.instanceId === call.instanceId && saved.ownerId === call.ownerId &&
+    saved.acceptance === call.acceptance && isDeepStrictEqual(saved.result, call.result);
+}
 
 /** Instance-group lifecycle: subtree traversal, retirement and explicit reactivation. */
 export class GroupService {
@@ -28,33 +47,69 @@ export class GroupService {
   async retireCompleted(root, { minIdleMs = 0 } = {}) {
     if (!root?.context || root.agent?.status !== 'idle') return { retired: [], skipped: 'coordinator-not-idle' };
     if (minIdleMs > 0 && Date.now() - Number(root.record.updatedAt ?? 0) < minIdleMs) return { retired: [], skipped: 'recent-activity' };
-    const tasks = root.context.state?.tasks ?? [];
+    const { record } = root, state = root.context.state ?? {}, tasks = state.tasks ?? [];
     if (tasks.some(task => task.state === 'active' && !task.control?.cancelledAt && task.provisional === true && (task.callIds?.length ?? 0) === 0 && (task.instanceIds?.length ?? 0) === 0))
       return { retired: [], skipped: 'active-undispatched-task' };
-    const activeInstanceIds = new Set(), archivedInstanceIds = new Set();
+    const liveIds = new Set(record.moduleInstances.filter(instance => instance.status !== 'retired').map(instance => instance.id));
+    if (!liveIds.size) return { retired: [] };
+    const calls = new Map(record.moduleCalls.map(call => [call.id, call]));
+    const committed = new Map((root.store?.record?.moduleCalls ?? []).map(call => [call.id, call]));
+    // A successful Host send whose checkpoint failed is still pending on disk.
+    const pending = new Set([...(record.notifications ?? []), ...(root.store?.record?.notifications ?? [])]
+      .filter(notice => notice.state === 'pending').map(notice => notice.callId));
+    const held = new Set(state.pending ?? []);
+    for (const id of state.pendingMessages ?? []) for (const taskId of state.messages?.[id] ?? []) held.add(taskId);
+    for (const turn of state.turns ?? []) if (!turn.ended) for (const id of turn.taskIds ?? []) held.add(id);
+    const queries = (record.queries ?? []).filter(query => !['completed', 'failed'].includes(query.status));
+    for (const query of queries) for (const id of query.taskIds ?? []) held.add(id);
+    const activeInstanceIds = new Set(), releasable = new Set();
     const collect = (task, target) => {
       for (const id of task.instanceIds ?? []) target.add(id);
       for (const callId of task.callIds ?? []) {
-        const call = root.record.moduleCalls.find(item => item.id === callId);
+        const call = calls.get(callId);
         if (call) target.add(call.instanceId);
       }
     };
-    for (const task of tasks) collect(task, task.state === 'active' && !task.control?.cancelledAt ? activeInstanceIds : archivedInstanceIds);
-    if (!archivedInstanceIds.size) return { retired: [] };
-    const instanceOfCall = callId => callId ? root.record.moduleCalls.find(call => call.id === callId)?.instanceId : undefined;
+    for (const task of tasks) {
+      if (!task.instanceIds?.some(id => liveIds.has(id)) && !task.callIds?.some(id => liveIds.has(calls.get(id)?.instanceId))) continue;
+      const cold = task.state === 'active' && task.memory === 'cold' && !task.provisional && !task.control?.pausedAt && !task.pinned && !task.attention && task.finished !== false &&
+        !record.paused && !record.userPaused && record.enabled !== false && !held.has(task.id) &&
+        (task.callIds ?? []).every(id => coldCallReady(root, calls.get(id), calls, committed, pending));
+      collect(task, task.state === 'archived' || task.control?.cancelledAt || cold ? releasable : activeInstanceIds);
+    }
+    if (!releasable.size) return { retired: [] };
+    // Preflight the entire tree, including indirect references, before dispose
+    // can revoke a single child. A stale cold label never overrides live work.
+    const holdCall = id => { if (calls.has(id)) activeInstanceIds.add(calls.get(id).instanceId); };
+    for (const id of pending) holdCall(id);
+    for (const call of calls.values()) if ((call.status && !CALL_TERMINAL.has(call.status)) || (call.promotion && !call.promotion.callId)) holdCall(call.id);
+    const seats = new Map();
+    for (const seat of record.sessions ?? []) {
+      seats.set(seat.id, seat.instanceId);
+      const member = this.runtime.members?.get(seat.id);
+      // Reviewer context reset is deferred until its *next* assignment; that
+      // flag by itself does not imply an active turn.
+      if (member?.busy || seat.isolationCallId || root.deferredWorkers?.has(seat.id)) activeInstanceIds.add(seat.instanceId);
+    }
+    const hold = (item, assignment = item.assignment) => {
+      for (const id of [item.sessionId, item.from, item.to, item.ownerId]) if (seats.has(id)) activeInstanceIds.add(seats.get(id));
+      for (const id of [item.instanceId, assignment?.instanceId, assignment?.targetInstanceId]) if (id) activeInstanceIds.add(id);
+      for (const id of [item.callId, item.ownerCallId, assignment?.callId, assignment?.targetCallId]) holdCall(id);
+    };
+    for (const item of record.deliveries) if (DELIVERY_PENDING.has(item.state)) hold(item);
+    // Escalation leaves a permanent audit row; follow the forwarded decision.
+    const resolved = new Set(record.requests.filter(item => item.status === 'resolved').map(item => item.escalatedFrom).filter(Boolean));
+    for (const item of record.requests) if (item.status === 'open' || (item.status === 'escalated' && !resolved.has(item.id))) hold(item);
+    for (const query of queries) hold(query, query.resume);
     const retired = [], skippedGroups = [];
-    const liveIds = new Set(root.record.moduleInstances.filter(instance => instance.status !== 'retired').map(instance => instance.id));
-    const groups = root.record.moduleInstances.filter(instance => instance.status !== 'retired' && instance.ownerId === root.id
+    const groups = record.moduleInstances.filter(instance => instance.status !== 'retired' && instance.ownerId === root.id
       && (!instance.ownerGroupId || instance.ownerGroupId === root.id || !liveIds.has(instance.ownerGroupId)));
     for (const group of groups) {
-      const subtree = this.subtree(root, group.id);
-      const ids = new Set(subtree.map(instance => instance.id));
-      if (!subtree.some(instance => archivedInstanceIds.has(instance.id))) continue;
+      if (root.agent.status !== 'idle') break;
+      const subtree = this.subtree(root, group.id, item => item.status !== 'retired');
+      if (!subtree.some(instance => releasable.has(instance.id))) continue;
       if (subtree.some(instance => activeInstanceIds.has(instance.id) || instance.pendingCall)) continue;
-      if (subtree.some(instance => ['busy', 'creating'].includes(instance.status) || (instance.activeCallIds ?? []).length > 0)) continue;
-      if (root.record.deliveries.some(delivery => DELIVERY_PENDING.has(delivery.state)
-        && (ids.has(delivery.assignment?.instanceId) || ids.has(delivery.assignment?.targetInstanceId) || ids.has(instanceOfCall(delivery.callId))))) continue;
-      if (root.record.requests.some(request => request.status === 'open' && ids.has(instanceOfCall(request.assignment?.callId)))) continue;
+      if (subtree.some(instance => ['busy', 'creating'].includes(instance.status) || instance.activeCallIds?.length || instance.queuedCallIds?.length)) continue;
       try {
         await this.dispose(root, root.coordinator, group.id);
         retired.push(group.id);

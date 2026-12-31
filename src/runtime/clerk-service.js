@@ -126,9 +126,9 @@ export class ClerkService {
     const tasks = (root.context?.state?.tasks ?? []).filter(task => ['archived', 'active'].includes(task.state));
     const cards = [];
     for (const task of tasks) {
-      if (since && Number(task.archivedAt ?? 0) < since) continue;
+      if (since && Number(task.archivedAt ?? task.lastActivityAt ?? task.createdAt ?? 0) < since) continue;
       const summary = task.summary ?? null;
-      const hay = [summary?.title, summary?.objective, ...(summary?.tags ?? []), summary?.outputs, ...(summary?.instanceAliases ?? [])]
+      const hay = [task.id, ...(task.callIds ?? []), ...(task.instanceIds ?? []), summary?.title, summary?.objective, ...(summary?.tags ?? []), summary?.outputs, ...(summary?.instanceAliases ?? []), ...(summary?.artifacts ?? [])]
         .filter(Boolean).join('\n').toLowerCase();
       if (text && !hay.includes(text)) continue;
       cards.push({ taskId: task.id, state: task.state, archivedAt: task.archivedAt ?? null, summary,

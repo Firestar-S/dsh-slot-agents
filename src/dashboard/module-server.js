@@ -10,6 +10,7 @@ import { requestRecoveryCall } from './recovery-service.js';
 import { pauseTask, resumeTask, previewCancel, cancelTask } from '../runtime/task-control.js';
 import { readAttributedTaskHistory } from './task-history.js';
 import { readAssetDependencies } from './asset-dependencies.js';
+import { documentRequestLimit, readDocument, saveDocumentDraft } from './document-service.js';
 import { readTaskReports } from './task-reports.js';
 import { exportTaskReports } from './report-export.js';
 import { httpStatus } from '../core/errors.js';
@@ -39,6 +40,8 @@ const ROUTES = Object.freeze({
   continue: { post: true, fields: ['rootId'] },
   drafts: { fields: ['rootId'] },
   draft: { fields: ['rootId', 'draftId'] },
+  document: { fields: ['rootId', 'id', 'revision', 'hash'] },
+  'document-draft': { post: true, bodyLimit: documentRequestLimit, fields: ['rootId', 'definition', 'base', 'draftId', 'expectedHash'] },
   publish: { post: true, fields: ['rootId', 'draftId', 'expectedHash', 'reviewedRisks'] },
   'asset-quarantine': { post: true, fields: ['rootId', 'kind', 'id', 'revision', 'hash', 'reason'] },
   discard: { post: true, fields: ['rootId', 'draftId', 'reason'] },
@@ -49,11 +52,15 @@ const ROUTES = Object.freeze({
   'tool-catalog': { fields: ['rootId'] },
   asset: { fields: ['rootId', 'kind', 'id', 'revision', 'hash', 'offset', 'limit'] },
   'module-interface': { fields: ['rootId', 'id', 'revision', 'hash'] },
+  'position-permissions': { fields: ['rootId', 'id', 'revision', 'hash'] },
+  'position-grant': { post: true, fields: ['rootId', 'id', 'revision', 'hash', 'key', 'confirm'] },
+  'position-revoke': { post: true, fields: ['rootId', 'key', 'confirm'] },
   'asset-versions': { fields: ['rootId', 'kind', 'id'] },
   'asset-dependencies': { fields: ['rootId', 'kind', 'id', 'revision', 'hash'] },
   'task-preview': { fields: ['rootId', 'taskId'] },
   'task-archive': { post: true, fields: ['rootId', 'taskId', 'expectedHash'] },
   'task-confirm': { post: true, fields: ['rootId', 'taskId', 'expectedHash'] },
+  'task-preference': { post: true, fields: ['rootId', 'taskId', 'pinned', 'topicId'] },
   'task-pause': { post: true, fields: ['rootId', 'taskId', 'reason'] },
   'task-resume': { post: true, fields: ['rootId', 'taskId'] },
   'task-cancel-preview': { fields: ['rootId', 'taskId'] },
@@ -65,14 +72,14 @@ const ROUTES = Object.freeze({
   'task-reports-export': { fields: ['rootId', 'taskId', 'format'] },
   'recovery-call': { post: true, fields: ['rootId', 'sourceCallId', 'targetInstanceId', 'objective', 'inputs'] },
 });
-async function readBody(req) {
+async function readBody(req, limit = 65536) {
   const chunks = []; let bytes = 0;
   for await (const chunk of req) {
     bytes += Buffer.byteLength(chunk);
-    if (bytes > 65536) { const error = new Error('Request body too large'); error.status = 413; throw error; }
+    if (bytes > limit) { const error = new Error('Request body too large'); error.status = 413; throw error; }
     chunks.push(Buffer.from(chunk));
   }
-  const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  const body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
   assert(body && typeof body === 'object' && !Array.isArray(body), 'Body must be an object');
   return body;
 }
@@ -125,11 +132,13 @@ export function moduleDashboardHandler(ctx, runtime, operation, options = {}) {
     }
     const route = ROUTES[operation];
     if (!route) return send(res, 404, { error: 'Unknown operation' });
+    if (operation.startsWith('position-') && (peer?.principal?.kind !== 'owner' || peer.interactions !== 'answer'))
+      return send(res, 403, { error: '需要可交互的工作台所有者身份' });
     const post = route.post === true;
     if (req.method !== (post ? 'POST' : 'GET')) { res.setHeader('allow', post ? 'POST' : 'GET'); return send(res, 405, { error: 'Method not allowed' }); }
     try {
       if (post && String(req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase() !== 'application/json') return send(res, 415, { error: 'Expected application/json' });
-      const args = post ? await readBody(req) : Object.fromEntries(new URL(req.url, 'http://localhost').searchParams);
+      const args = post ? await readBody(req, route.bodyLimit) : Object.fromEntries(new URL(req.url, 'http://localhost').searchParams);
       if (post) assert(Object.keys(args).every(key => route.fields.includes(key)), 'Unknown request field');
       if (operation === 'roots') return send(res, 200, { roots: options.listRoots ? await options.listRoots() : [...runtime.roots.values()].map(root => ({ rootId: root.id, title: root.agent.session?.header?.title ?? root.id })) });
       assert(typeof args.rootId === 'string' && args.rootId, 'rootId required');
@@ -161,6 +170,27 @@ export function moduleDashboardHandler(ctx, runtime, operation, options = {}) {
       }
       if (!runtime.roots.has(args.rootId)) return send(res, 404, { error: 'Native module root is not loaded; legacy sessions require a new session' });
       const root = liveRoot(ctx, runtime, args.rootId);
+      if (operation.startsWith('position-')) {
+        const verifyOwner = () => assert(!peer.signal?.aborted && !runtime.closed && liveRoot(ctx, runtime, args.rootId) === root, '授权会话已失效');
+        const result = await runtime.serial(root.id, async () => {
+          verifyOwner();
+          const permissions = runtime.positionPermissions;
+          const ref = Object.keys(args).some(name => ['id', 'revision', 'hash'].includes(name))
+            ? normalizeExactRef({ id: args.id, revision: post ? args.revision : Number(args.revision), hash: args.hash }) : null;
+          if (operation === 'position-permissions') return permissions.inspect(root, ref);
+          assert(typeof args.key === 'string' && /^[a-f0-9]{64}$/.test(args.key), '请重新检查岗位权限');
+          if (operation === 'position-grant') {
+            assert(args.confirm === 'grant' && ref, '请确认精确模块版本及岗位');
+            await permissions.grant(root, ref, args.key, verifyOwner);
+          } else {
+            assert(args.confirm === 'revoke', '请确认撤销授权');
+            await permissions.revoke(root, args.key);
+          }
+          runtime.adapter.refreshPosition(args.key);
+          return { ok: true };
+        });
+        return send(res, 200, result);
+      }
       if (operation === 'retry-preview' || operation === 'retry-confirm') {
         const result = await runtime.serial(root.id, async () => {
           assert(liveRoot(ctx, runtime, args.rootId) === root && typeof args.deliveryId === 'string' &&
@@ -222,6 +252,16 @@ export function moduleDashboardHandler(ctx, runtime, operation, options = {}) {
           return runtime.setUserPaused(root, operation === 'pause');
         });
         if (operation === 'continue') await runtime.kick(root);
+        return send(res, 200, { ok: true, result });
+      }
+      if (operation === 'task-preference') {
+        const { taskId, pinned, topicId } = args;
+        assert(typeof taskId === 'string' && taskId.trim(), 'taskId required');
+        assert(pinned !== undefined || topicId !== undefined, 'Missing task preference');
+        assert(pinned === undefined || typeof pinned === 'boolean', 'pinned must be boolean');
+        assert(topicId === undefined || (typeof topicId === 'string' && topicId.trim()), 'Invalid topicId');
+        const preference = { taskId, ...(pinned !== undefined ? { pinned } : {}), ...(topicId !== undefined ? { topicId } : {}) };
+        const result = await runtime.setTaskPreference(root.id, preference, root.agent);
         return send(res, 200, { ok: true, result });
       }
       if (operation === 'task-pause' || operation === 'task-resume') {
@@ -301,6 +341,16 @@ export function moduleDashboardHandler(ctx, runtime, operation, options = {}) {
       }
       if (operation === 'drafts') return send(res, 200, { drafts: (root.record.assetDrafts ?? []).filter(draft => (draft.status ?? 'pending') === 'pending').map(draft => ({ id: draft.id, kind: draft.kind, assetId: draft.definition.id, contentHash: draft.contentHash, createdAt: draft.createdAt, status: draft.status ?? 'pending', provenance: draft.provenance ?? null })) });
       if (operation === 'draft') return send(res, 200, await root.authoring.preview(args.draftId));
+      if (operation === 'document') {
+        assert(Object.keys(args).every(key => route.fields.includes(key)), 'Unknown request field');
+        return send(res, 200, await readDocument(root.library, args));
+      }
+      if (operation === 'document-draft') {
+        const result = await runtime.serial(root.id, () => saveDocumentDraft(runtime, root, args, () => {
+          assert(!peer?.signal?.aborted && !runtime.closed && liveRoot(ctx, runtime, args.rootId) === root, '会话已失效');
+        }));
+        return send(res, 200, result);
+      }
       if (operation === 'discard') {
         assert(typeof args.draftId === 'string' && args.draftId.trim(), 'draftId required');
         const result = await runtime.serial(root.id, () => {

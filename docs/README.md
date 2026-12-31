@@ -8,6 +8,7 @@ Slot Agents 是 DeepSeek Harness 的原生多代理团队插件。本目录只�
 - [工作台说明](slot-agents/workbench.md)：任务看板、实例组、内部调用、资产草稿和任务确认。
 - [任务档案与调用详情](slot-agents/guides/task-dossier.md)：只读任务历史、证据和归档。
 - [资料库布局与示例](../library/README.md)：module、skill、document 的目录、不可变包约定和 seed 流程。
+- [Markdown 文档流转](DOCUMENTS-CLI.md)：导入、查询版本与精确导出。
 
 ## 设计与实现
 

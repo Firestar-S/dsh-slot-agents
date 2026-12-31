@@ -57,7 +57,7 @@ export function Empty({ icon = 'doc', title, children }) {
 export function shortId(value) {
   if (!value) return '—';
   const raw = String(value);
-  const tail = raw.startsWith('session-') ? raw.slice(8) : raw;
+  const tail = raw.replace(/^(?:session-|task-group-)/, '');
   return tail.length > 8 ? `${tail.slice(0, 8)}…` : tail;
 }
 export function formatTokens(value) {
@@ -153,8 +153,6 @@ export const OVERVIEW_STYLE = [
   '.sa-task-board{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}',
   '.sa-task-lane{border:1px solid var(--sa-border);border-radius:10px;background:var(--sa-surface-2);padding:9px;min-width:0;min-height:150px;display:flex;flex-direction:column}',
   '.sa-task-lane[data-lane=working]{background:#f7fbff}',
-  '.sa-task-lane[data-lane=confirm]{background:#fffdf5}',
-  '.sa-task-lane[data-lane=cancelled]{background:#fafafa}',
   '.sa-task-lane-head{display:flex;align-items:center;gap:6px;padding:0 2px 8px}',
   '.sa-task-lane-title{font-size:11.5px;font-weight:700;letter-spacing:.02em}',
   '.sa-task-lane-count{margin-left:auto;min-width:20px;height:18px;padding:0 6px;border-radius:999px;background:#e9edf1;color:#5d6873;font-size:10px;font-weight:700;display:inline-flex;align-items:center;justify-content:center}',

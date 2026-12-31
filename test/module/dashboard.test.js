@@ -68,6 +68,28 @@ test('setup reports a pending root session while the host is still resuming its 
   assert.deepEqual(res.body, { error: 'Root session is still loading', code: 'ROOT_SESSION_PENDING' });
 });
 
+test('task preferences are owner-only validated POSTs, scoped to one live root without confirmation or dispatch', async () => {
+  const h = fixture();
+  const send = (fields, kind = 'owner') => h.invoke('task-preference', { method: 'POST', peer: { principal: { kind } },
+    body: { rootId: 'root', taskId: 'work', ...fields } });
+  h.runtime.setTaskPreference = async (id, fields, actor) => {
+    assert.equal(id, 'root'); assert.equal(actor, h.agent);
+    h.seen.push(fields); return fields;
+  };
+  assert.equal((await h.invoke('task-preference')).status, 405);
+  assert.equal((await send({ pinned: false }, 'guest')).status, 403);
+  for (const fields of [{}, { pinned: 0 }, { pinned: true, taskId: ' ' }, { topicId: ' ' }, { topicId: true }, { pinned: true, acceptance: 'accepted' }]) {
+    assert.equal((await send(fields)).status, 400);
+  }
+  assert.deepEqual(h.seen, []);
+  for (const fields of [{ pinned: false }, { topicId: 'archive' }, { topicId: 'work' }]) {
+    const response = await send(fields);
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.body.result, { taskId: 'work', ...fields });
+  }
+  assert.equal(h.seen.length, 3);
+});
+
 test('routes require authenticated same-origin connection and correct method/content type', async () => {
   const h = fixture(); h.reject(403);
   assert.equal((await h.invoke('state')).status, 403);
@@ -275,7 +297,10 @@ test('route registration uses native operations, and teardown remains scoped', (
   assert.ok(paths.includes('/plugins/slot-agents/reconnect-worker'));
   assert.ok(paths.includes('/plugins/slot-agents/retry-preview'));
   assert.ok(paths.includes('/plugins/slot-agents/retry-confirm'));
-  assert.equal(paths.length, 43);
+  assert.ok(paths.includes('/plugins/slot-agents/task-preference'));
+  for (const operation of ['permissions', 'grant', 'revoke']) assert.ok(paths.includes(`/plugins/slot-agents/position-${operation}`));
+  for (const operation of ['document', 'document-draft']) assert.ok(paths.includes(`/plugins/slot-agents/${operation}`));
+  assert.equal(paths.length, 49);
   for (const action of ['preview', 'confirm']) assert.ok(paths.includes(`/plugins/slot-agents/recovery-${action}`));
   for (const action of ['stats', 'verify', 'migrate', 'clean']) assert.ok(paths.includes(`/plugins/slot-agents/storage-${action}`));
   for (const operation of ['member-name', 'drafts', 'draft', 'publish', 'discard', 'task-preview', 'task-archive', 'task-confirm', 'asset-quarantine', 'task-pause', 'task-resume', 'task-cancel-preview', 'task-cancel', 'dossier', 'dossier-export', 'recovery-call', 'module-interface', 'pause', 'continue']) assert.equal(paths.includes(`/plugins/slot-agents/${operation}`), true);

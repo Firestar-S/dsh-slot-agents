@@ -312,6 +312,41 @@ test('recovery facts are visible in the paused alert after a read-only inspectio
   assert.equal(h.requests.at(-1)[0], '/plugins/slot-agents/action');
 });
 
+test('topics absorb later work; search covers sleeping and archived cards, opens exact dossier and preferences remain root scoped', async () => {
+  const live = { ...snapshot, requests: [], deliveries: [], tasks: [
+    { id: 'old', state: 'archived', title: '计划草案', memory: 'archived', topicId: 'old' },
+    { id: 'cold', state: 'active', title: '最终文件 report.md', finished: true, memory: 'cold', topicId: 'old' },
+    { id: 'active', state: 'active', title: '仍在进行', finished: false, memory: 'hot', topicId: 'active' },
+    { id: 'follow', state: 'active', title: '补充条件', finished: true, memory: 'warm', topicId: 'active' },
+    { id: 'settled', state: 'active', title: '报告', callIds: ['call-a'], finished: true, memory: 'warm' },
+  ] };
+  const h = clientFixture([live], async url => ({ ok: true, json: async () => url.includes('/state') ? live : { ok: true } }));
+  const first = h.render(), html = renderToStaticMarkup(first);
+  assert.match(html, /同话题另有 1 项工作/);
+  assert.match(html, /2 个话题 · 3 项工作/);
+  assert.doesNotMatch(html, /等待你确认|待你确认|份输出待接受|最终文件|计划草案/);
+  assert.match(html, /最近工作/);
+  assert.equal(nodes(first).filter(node => node.props?.['data-topic'] === 'active').length, 1);
+  const oldPin = button(first, '固定');
+  await oldPin.props.onClick();
+  assert.match(h.requests[0][0], /task-preference$/);
+  assert.deepEqual(JSON.parse(h.requests[0][1].body), { rootId: 'root', taskId: 'active', pinned: true });
+  assert.match(h.requests[1][0], /state\?/);
+  button(h.render(), '搜索所有工作 · 历史 2 条').props.onClick();
+  const search = h.render();
+  assert.match(renderToStaticMarkup(search), /已归档 · 只读/);
+  nodes(search).find(node => node.props?.['aria-label'] === '搜索所有工作').props.onChange({ target: { value: '计划 REPORT' } });
+  const filtered = h.render();
+  assert.match(renderToStaticMarkup(filtered), /最终文件 report.md/);
+  assert.doesNotMatch(renderToStaticMarkup(filtered), /已归档 · 只读/);
+  const row = nodes(filtered).find(node => node.props?.className === 'sa-row' && renderToStaticMarkup(node).includes('report.md'));
+  button(row, '任务详情').props.onClick();
+  assert.equal(nodes(h.render()).find(node => node.type === TaskDetail).props.task.id, 'cold');
+  h.render('other');
+  await oldPin.props.onClick();
+  assert.equal(h.requests.length, 2);
+});
+
 test('task detail one-click archive accepts pending outputs, archives, and removes the active task', async () => {
   const task = { id: 'task-active', title: 'Current user task', state: 'active', callIds: ['call-a'], instanceIds: [] };
   const live = { ...snapshot, tasks: [task], deliveries: [], requests: [] };

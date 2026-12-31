@@ -113,6 +113,7 @@ test('the inline ModuleSpec example in the Coordinator tool description is itsel
   assert.ok(start >= 0 && end > start, 'inline example is present');
   const spec = normalizeModuleSpec(JSON.parse(description.slice(start, end)));
   assert.equal(spec.entry, 'supervisor');
+  assert.deepEqual(spec.positions.worker.tools.allow, ['read', 'glob', 'grep', 'write', 'edit']);
   assert.deepEqual(spec.positions.worker.outputs.result, { type: 'object', description: '', required: true, binding: 'call' });
   assert.ok(spec.positions.worker.produces.includes('result'));
 });

@@ -11,6 +11,7 @@ import { waitForAgentToolNames } from './runtime/agent-tools.js';
 import Schema from '@deepseek-ai/schemastery';
 import { createToolRegistry, HOST_TOOL_EFFECTS } from './core/tool-registry.js';
 import { CapabilityPolicies } from './runtime/capability-policies.js';
+import { positionGrantDomain, PositionPermissions } from './runtime/position-permissions.js';
 
 export const Config = Schema.object({
   globalLibrary: Schema.string().default('').description('可选的共享资料库绝对路径。仅供读取；留空不跨工作区检索。'),
@@ -37,6 +38,9 @@ export function defaultRootModule() {
 export async function apply(ctx, config = {}) {
   const toolRegistry = createToolRegistry(config.hostTools);
   const anchor = await AnchorStore.open(ctx);
+  let grants;
+  try { grants = await ctx.storageDomain.open(positionGrantDomain); }
+  catch (error) { await anchor.close(); throw error; }
   const workspaceOf = agent => agent.session?.header?.cwd ?? process.cwd();
   const roots = {
     async initialize(rootId, agent, module) {
@@ -47,7 +51,9 @@ export async function apply(ctx, config = {}) {
     exists: (rootId, agent) => ModuleStore.exists({ workspace: workspaceOf(agent), rootId }),
   };
   const capabilityPolicies = new CapabilityPolicies();
-  const runtime = new ModuleRuntime(ctx, { roots, toolRegistry, capabilityPolicies, library: workspace => new LayeredLibrary({ workspace, globalLibrary: config.globalLibrary }) });
+  const runtime = new ModuleRuntime(ctx, { roots, toolRegistry, capabilityPolicies,
+    positionPermissions: new PositionPermissions(ctx, grants.table('grants')),
+    library: workspace => new LayeredLibrary({ workspace, globalLibrary: config.globalLibrary }) });
   activeRuntime = runtime;
   // Narrow, mechanism-only extension surface for independently packaged domain
   // policies. The core never parses a namespace's vocabulary or grants it here.
@@ -64,7 +70,7 @@ export async function apply(ctx, config = {}) {
     if (watchdog) clearInterval(watchdog);
     await Promise.allSettled([recovery, ...starts.values(), ...(runtime.watchdogRuns?.values() ?? [])]);
     try { await runtime.dispose(); }
-    finally { if (activeRuntime === runtime) activeRuntime = null; await anchor.close(); }
+    finally { if (activeRuntime === runtime) activeRuntime = null; await Promise.all([anchor.close(), grants.close()]); }
   });
   runtime.install();
   // Advisory supervision tick: pauses stalled running calls and reports context
@@ -126,6 +132,13 @@ export async function apply(ctx, config = {}) {
     const id = String(agent.id);
     if (isRoleSession(id) || gates.has(agent)) return;
     gates.add(agent);
+    // Lazy roots must exist before the first human pre-step after reopening.
+    // The request hook runs too late to contribute history to that same step.
+    gateDisposers.push(agent.ctx.on('agent/pre-step', async (payload, next) => {
+      if (!closed && !isRoleSession(id) && !runtime.roots.has(id) &&
+          payload.messages?.some(message => message.source?.kind === 'user') && presetAgent(agent)) await restore(agent);
+      return next();
+    }));
     gateDisposers.push(agent.ctx.on('agent/request', async (request, next) => {
       if (closed) return next();
       if (!isRoleSession(id)) {

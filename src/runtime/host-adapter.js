@@ -197,6 +197,12 @@ export class HostAdapter {
     try {
       const assignment = this._assignment(row);
       const native = row.nativeNames.has(exec.name) && row.role === ROLE.Agent;
+      const permission = row.options.positionPermission;
+      if (permission && !['inspect_assignment', 'submit_request', 'submit_result'].includes(exec.name)) {
+        permission.require();
+        if (row.permissionBlocked || permission.mode(row.agent.session) !== permission.preset || this.ctx.approval.overrideOf(row.agent.session) !== 'never')
+          return '岗位权限已变化，请重新确认授权或重建岗位';
+      }
       const grant = native ? this.toolRegistry.get(exec.name) : undefined;
       if (native && !grant) return 'Host tool grant is missing or revoked';
       if (grant?.source === 'host') {
@@ -286,7 +292,56 @@ export class HostAdapter {
     try { this.onError?.(row.error, row); } catch { /* diagnostics cannot lift the guard */ }
   }
 
+  _applyPosition(row) {
+    const permission = row.options.positionPermission;
+    const session = row.agent.session;
+    if (row.role !== ROLE.Agent || row.options.contextSnapshot || row.options.explicitContext)
+      throw new Error('Position permissions require a declared Agent seat without copied or explicit context');
+    permission.require();
+    if (permission.preset === 'read-only') {
+      // Not every DSH deployment has a named read-only preset. Only narrow
+      // via the standard delegation event; never synthesize a writable mode.
+      session.append('sandbox/mode', { mode: 'read-only', source: 'delegation' });
+    } else this.ctx.permissionPresets.set(session, permission.preset);
+  }
+
+  _pinPosition(row) {
+    const permission = row.options.positionPermission;
+    this.ctx.approval.setPolicy(row.agent, 'never');
+    if (this.ctx.approval.overrideOf(row.agent.session) !== 'never' ||
+        permission.mode(row.agent.session) !== (row.permissionBlocked ? 'read-only' : permission.preset))
+      throw new Error('Cannot verify position sandbox or approval policy');
+  }
+
+  _blockPosition(row) {
+    row.permissionBlocked = true;
+    row.agent.session.append('sandbox/mode', { mode: 'read-only', source: 'delegation' });
+  }
+
+  // One grant may be in use by several instances and live roots. The guard
+  // also rechecks the table, including across a concurrent create/resume.
+  refreshPosition(key) {
+    for (const row of this.rows.values()) {
+      if (!row.ready || row.disposed || row.options.positionPermission?.key !== key) continue;
+      try {
+        try { this._applyPosition(row); row.permissionBlocked = false; }
+        catch { this._blockPosition(row); }
+        this._pinPosition(row);
+      } catch (error) { this._quarantine(row, error); }
+    }
+  }
+
   _copyPermissions(row, rootAgent) {
+    if (row.options.positionPermission) {
+      try { this._applyPosition(row); }
+      catch (error) {
+        // A revoked grant must not lock its owner out of the entire root on
+        // restart. Restore the seat disabled, never with its old full access.
+        if (!row.resuming || error.code !== 'UNAUTHORIZED') throw error;
+        this._blockPosition(row);
+      }
+      return;
+    }
     const copiedPreset = row.options.contextSnapshot?.permissionPreset;
     if (row.options.contextSnapshot) {
       const permissions = this.ctx.permissionPresets;
@@ -544,6 +599,7 @@ export class HostAdapter {
     if (independent && options.contextSnapshot) throw new Error('Independent session cannot seed role history');
     const row = this._row(options);
     row.owned = true;
+    row.resuming = resume;
     let factorySettled;
     row.factoryPending = new Promise(resolve => { factorySettled = resolve; });
     const operation = (async () => {
@@ -598,14 +654,22 @@ export class HostAdapter {
             }
           }
         }
-        row.ready = true;
         // A role child has no answerer for an approval prompt, so an inherited `ask`
         // policy would fail closed mid-task. The sandbox mode still bounds every write,
         // which is the same tradeoff the in-process delegation path makes.
-        if (!resume && this.ctx.approval) {
+        if (options.positionPermission) {
+          if (!row.permissionBlocked) {
+            options.positionPermission.require();
+            // Fresh DSH sessions may pin the user's default in agent/created
+            // when the initial set() was a no-op against deployment defaults.
+            if (options.positionPermission.mode(row.agent.session) !== options.positionPermission.preset) this._applyPosition(row);
+          }
+          this._pinPosition(row);
+        } else if (!resume && this.ctx.approval) {
           try { this.ctx.approval.setPolicy(row.agent, 'never'); }
           catch { /* keep the inherited policy; the sandbox still applies */ }
         }
+        row.ready = true;
         return row;
       } catch (error) {
         factorySettled();

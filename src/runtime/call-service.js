@@ -94,6 +94,8 @@ export class CallService {
         if (parent.composition.calls[compositionAlias]) throw new Error('Composition call selection is already fixed');
       }
     }
+    if (isolation?.contextMode !== 'explicit' && Object.values(instance.module.positions).some(p => p.permissions))
+      this.ports.checkPermissions(root, instance);
     const projected = await this.ports.projectInputs(root, instance.module, entryAgent ? entryName : supervisorPosition, selectedInputs, instance.id, readOnly, { readOnly, authorization, isolation });
     return { ownerId, instance, objective, inputs, constraints, acceptance, taskIds, readOnly, authorization, isolation, entryAgent, projected, compositionAlias };
   }

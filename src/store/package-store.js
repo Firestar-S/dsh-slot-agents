@@ -34,6 +34,32 @@ const writers = new Map();
 const fail = (message) => { throw new PackageIntegrityError(message); };
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
+// The reviewed/runtime definition stays inline. Only the immutable package
+// splits it, so a merge patch never inherits an outdated copy as an attachment.
+const DOCUMENT_ENTRY = 'document.md';
+function encodeDefinition(kind, body, sources) {
+  if (kind !== 'documents' || body.format !== 'slot-agents/document') return body;
+  if (body.version !== 1 || typeof body.text !== 'string' || !body.text.isWellFormed() || Object.hasOwn(body, 'entry')) {
+    throw new TypeError('Expected inline UTF-8 document definition');
+  }
+  for (const name of sources.keys()) {
+    if (name.split('/')[0].toLowerCase() === DOCUMENT_ENTRY) throw new TypeError('Reserved document file document.md');
+  }
+  const { text, ...metadata } = body;
+  sources.set(DOCUMENT_ENTRY, Buffer.from(text));
+  return { ...metadata, version: 2, entry: DOCUMENT_ENTRY };
+}
+
+function decodeDocument(metadata, bytes) {
+  if (metadata.format !== 'slot-agents/document' || metadata.entry !== DOCUMENT_ENTRY || !bytes || Object.hasOwn(metadata, 'text')) {
+    fail('Invalid document v2: expected a single manifest-backed document.md body');
+  }
+  const { entry, ...body } = metadata;
+  // Keep BOM, CRLF and trailing whitespace byte-for-byte on re-export.
+  try { return { ...body, version: 1, text: new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes) }; }
+  catch (cause) { throw new PackageIntegrityError('Invalid UTF-8 in document.md', { cause }); }
+}
+
 function kindDirectory(kind) {
   if (!Object.hasOwn(PACKAGE_KINDS, kind)) throw new TypeError(`Unknown package kind '${kind}'`);
   return PACKAGE_KINDS[kind];
@@ -231,10 +257,11 @@ export class PackageStore {
     }
     const actual = await inventoryFiles(packageRoot);
     if (canonical(actual) !== canonical([...names, 'manifest.json'].sort())) fail(`Package file inventory mismatch '${packageRoot}'`);
-    let body;
+    let body, markdown;
     for (const path of names) {
       const bytes = await readBytes(join(packageRoot, path));
       if (!sameDigest(rawHash(bytes), manifest.files[path])) fail(`Package file SHA-256 mismatch '${path}' in '${packageRoot}'`);
+      if (kind === 'documents' && path === DOCUMENT_ENTRY) markdown = bytes;
       if (attachments && path !== manifest.definition) attachments.set(path, bytes);
       if (path === manifest.definition) {
         try { body = JSON.parse(bytes.toString('utf8')); }
@@ -244,6 +271,10 @@ export class PackageStore {
     // canonical validates data-only JSON independently of any asset-type parser.
     canonical(body);
     if (!object(body) || body.id !== id) fail(`Package definition identity mismatch '${packageRoot}'`);
+    if (kind === 'documents' && body.version === 2) {
+      body = decodeDocument(body, markdown);
+      attachments?.delete(DOCUMENT_ENTRY);
+    }
     if (kind === 'tools' && (body.entry === 'definition.json' || !Object.hasOwn(manifest.files, body.entry))) fail(`Missing tool entry in '${packageRoot}'`);
     return { entry: { id, revision, hash: digest, body, packageRoot, createdAt: manifest.createdAt }, files: manifest.files };
   }
@@ -275,7 +306,8 @@ export class PackageStore {
     const idDirectory = this.#idDirectory(kind, body.id);
     const sources = fileMap(files);
     if (kind === 'tools' && !sources.has(body.entry)) throw new TypeError('Missing tool entry in package files');
-    sources.set('definition.json', Buffer.from(`${canonical(body)}\n`));
+    const definition = encodeDefinition(kind, body, sources);
+    sources.set('definition.json', Buffer.from(`${canonical(definition)}\n`));
     const hashes = Object.fromEntries([...sources].sort(([a], [b]) => a.localeCompare(b)).map(([path, bytes]) => [path, rawHash(bytes)]));
 
     return withWriter(idDirectory, async () => {

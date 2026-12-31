@@ -1,7 +1,7 @@
 import { clone } from '../store/canonical.js';
 import { ROLE } from '../core/roles.js';
 import { defaultToolRegistry } from '../core/tool-registry.js';
-import { moduleLimits } from '../module/spec.js';
+import { isReadOnlyPosition, moduleLimits } from '../module/spec.js';
 import { policyApprovalFor, stageOf } from '../module/review-policy.js';
 import { agentToolDefinitions } from './agent-tools.js';
 import { reviewMaterials } from './review-materials.js';
@@ -88,7 +88,8 @@ export class ReviewService {
       target = root.registry.instance(child.instanceId);
       const position = target.module.entry;
       const role = target.module.positions[position].role;
-      extra.childCallScope = { position, role, readOnly: child.readOnly === true };
+      const readOnly = isReadOnlyPosition(target.module.positions[position], child.readOnly);
+      extra.childCallScope = { position, role, readOnly };
       if (child.isolation) {
         extra.childCallScope.isolation = clone(child.isolation);
         if (child.isolation.materials) extra.childCallScope.note = 'Only the material tool may explore these workspace paths, subject to declared read/glob/grep/read_image permissions. No unrestricted native tools.';
@@ -98,7 +99,7 @@ export class ReviewService {
         if (!entrySeat) throw new Error('Child entry Agent unavailable for review');
         // Project the effective ceiling without mutating the signed call or granting tools.
         definition.context.executionTools = [...this.ports.nativeToolScope(root, entrySeat, child),
-          ...(child.readOnly ? [] : (entrySeat.packageTools ?? []).map(tool => tool.name))];
+          ...(readOnly ? [] : (entrySeat.packageTools ?? []).map(tool => tool.name))];
       } else {
         extra.childCallScope.note = 'Supervisor delegates to its own team. This is not an Agent work order. Agent tools are checked in subsequent work reviews; empty direct contracts do not imply a text-only team.';
       }

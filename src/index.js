@@ -1,6 +1,6 @@
 // Native module API. Workflow/employee/roster compatibility exports are removed.
 export { ROLE, LEDGER_ROLES, CLERK_ROLES, ALL_ROLES } from './core/roles.js';
-export { MODULE_FORMAT, SPEC_VERSION, DEFAULT_LIMITS, normalizeModuleSpec, parseModuleSpec, createSupervisedModuleSpec } from './module/spec.js';
+export { MODULE_FORMAT, SPEC_VERSION, DEFAULT_LIMITS, normalizeModuleSpec, parseModuleSpec, createSupervisedModuleSpec, createFileEditingModuleSpec } from './module/spec.js';
 export { normalizeExactRef, normalizePort, normalizePorts, normalizeBinding, normalizeBindings, validatePortValue, matchPortTypes } from './module/ports.js';
 export { compileModule } from './module/compiler.js';
 export { createCompositionPlan, resolveReadyInputs, resolveCompositionOutputs } from './module/wiring.js';

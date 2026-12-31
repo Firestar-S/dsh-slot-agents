@@ -63,6 +63,24 @@ test('SSR renders the task header and a folded raw dossier without reading or se
   assert.doesNotMatch(html, /data-raw="dossier"/); assert.doesNotMatch(html, /<textarea|追问输入|发送追问/);
 });
 
+test('cold work can be pinned, split, merged into a historical topic and explicitly confirmed; archives stay read-only', async () => {
+  const h = harness(), edits = [], cold = { ...task, memory: 'cold', finished: true, pinned: false, topicId: 'other' };
+  const topics = [{ id: 'other', label: 'same topic' }, { id: 'past', label: 'previous topic' }];
+  h.render({ task: cold, topics, calls, onArchive() {}, preference: (id, patch) => edits.push([id, JSON.parse(JSON.stringify(patch))]) });
+  assert.match(h.html(), /确认完成并归档/);
+  await h.click('固定');
+  await h.click('拆为独立话题');
+  assert.equal(h.find('并入话题').props.disabled, true);
+  h.find('选择要并入的话题').props.onChange({ target: { value: 'past' } });
+  await h.click('并入话题');
+  h.render({ task: { ...cold, pinned: true } });
+  await h.click('取消固定');
+  assert.deepEqual(edits, [[task.id, { pinned: true }], [task.id, { topicId: task.id }], [task.id, { topicId: 'past' }], [task.id, { pinned: false }]]);
+  h.render({ task: { ...cold, state: 'archived', memory: 'archived' } });
+  assert.doesNotMatch(h.html(), /固定|并入话题|拆为独立话题|暂停任务|中止任务|确认完成并归档/);
+  assert.match(h.html(), /已归档/);
+});
+
 test('mount reads the latest single-task turn and separates human triggers, agent messages and replies', async () => {
   const latest = page({ offset: 1, totalTurns: 2, reports: [report({ index: 1, turnId: 2,
     triggers: [{ seq: 3, type: 'user/message', sourceKind: 'user', text: '请继续', time: 30 },

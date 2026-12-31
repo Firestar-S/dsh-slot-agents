@@ -2,6 +2,25 @@ import { randomUUID } from 'node:crypto';
 import { ROLE } from '../core/roles.js';
 import { CALL_TERMINAL, DELIVERY_PENDING } from '../core/taxonomy.js';
 import { clone } from '../store/canonical.js';
+import { openWorkAssignment } from './assignments.js';
+
+const PLAN_BUDGET = 'plan-revision-budget';
+
+// Recompute from the pinned module and the live serial work slot, both at
+// request and decision time. A free-form request must never create authority.
+function revisionTarget(call, supervisor, assignment, limit, ownerId) {
+  if (supervisor.role !== ROLE.Supervisor || assignment?.purpose !== 'call' ||
+      supervisor.instanceId !== call.instanceId || assignment.taskId !== call.taskId || call.ownerId !== ownerId) {
+    throw new Error('Only the assigned Supervisor can request a plan revision from this call owner');
+  }
+  if (call.planRevisionGrant) throw new Error('This call already received its one extra plan revision');
+  const work = openWorkAssignment(call);
+  if (call.status !== 'running' || call.reviewDeadlock || !Number.isSafeInteger(limit) || (call.planRevisions ?? 0) !== limit ||
+      !(work?.status === 'awaiting-work' || (work?.status === 'awaiting-decision' && work.divergence))) {
+    throw new Error('Plan revision approval requires exhausted revisions and a pending or blocked work result');
+  }
+  return { taskId: work.taskId, atRevision: limit };
+}
 
 /**
  * Bind ports to one root per operation. The caller owns serialization and saves.
@@ -10,7 +29,7 @@ import { clone } from '../store/canonical.js';
  * queue drain and submission-only operations are awaited by the resolver.
  */
 export async function submitRequest({
-  rootId, requests, supervisorOf, instanceOwner, getMember, callRecord, getTask, notifyRoot, enqueue,
+  rootId, requests, supervisorOf, instanceOwner, getMember, callRecord, getTask, notifyRoot, enqueue, maxPlanRevisions,
 }, member, args) {
   if (typeof args.reason !== 'string' || !args.reason.trim()) throw new Error('Request reason required');
   const assignment = member.assignment;
@@ -27,7 +46,14 @@ export async function submitRequest({
     request.clauses = clone(call.reviewDeadlock.clauses ?? []);
     request.escalations = [{ from: member.id, to: ownerId, at: Date.now(), decision: 'escalate' }];
   }
-  requests.push(request);
+  if (request.type === PLAN_BUDGET) {
+    const call = callRecord(assignment.callId);
+    request.planRevision = revisionTarget(call, member, assignment, maxPlanRevisions(call.instanceId), ownerId);
+    if (requests.some(r => r.type === PLAN_BUDGET && r.assignment?.callId === call.id && r.status === 'open')) {
+      throw new Error('A plan revision request is already open for this call');
+    }
+    request.options = ['approve', 'reject'];
+  }
   const owner = ownerId === rootId ? null : getMember(ownerId);
   let ownerCall = null;
   if (owner) {
@@ -36,6 +62,8 @@ export async function submitRequest({
     const call = callRecord(assignment.callId);
     ownerCall = owner.instanceId === call.instanceId ? call : call.parentCallId ? callRecord(call.parentCallId) : null;
   }
+  if (request.type === PLAN_BUDGET && ownerId !== rootId && !ownerCall) throw new Error('Plan revision owner is unavailable');
+  requests.push(request);
   if (ownerCall) {
     const task = getTask(ownerCall.taskId);
     request.ownerCallId = ownerCall.id;
@@ -48,8 +76,9 @@ export async function submitRequest({
   return { requestId: request.id, status: 'open' };
 }
 
-function requestPayload({ id, type, reason, evidence, options }) {
-  return { requestId: id, type, reason, evidence, options };
+function requestPayload({ id, type, reason, evidence, options, planRevision }) {
+  return { requestId: id, type, reason, evidence, options,
+    ...(planRevision ? { details: { ...planRevision, approve: 'One extra revision for this work item only', reject: 'Cancel this call' } } : {}) };
 }
 
 function enqueueRequest(enqueue, owner, call, task, request) {
@@ -121,6 +150,9 @@ export async function resolveRequest(ports, member, args) {
     const call = callRecord(request.assignment.callId);
     if (CALL_TERMINAL.has(call.status) || call.status === 'cancel-requested') throw new Error('Request call is no longer active');
   }
+  // Free-form requests already stored by older versions have no pinned target;
+  // even if named like this feature, they remain plain non-authorizing requests.
+  if (request.type === PLAN_BUDGET && request.planRevision) return resolveRevision(ports, member, recipient, request, args);
   let responseAssignment = request.assignment;
   if (request.type === 'parallel-read-stopped' && member.role === ROLE.Coordinator &&
       request.assignment.callId && callRecord(request.assignment.callId).parallelRead?.stopped) {
@@ -183,4 +215,36 @@ export async function resolveRequest(ports, member, args) {
   request.note = args.note ?? '';
   if (member.role === ROLE.Coordinator) request.resolvedByUser = true;
   return { requestId: request.id, status: 'resolved' };
+}
+
+async function resolveRevision(ports, member, recipient, request, { decision, note = '' }) {
+  if (!['approve', 'reject'].includes(decision)) throw new Error('Plan revision requires approve or reject (cancel this call)');
+  const call = ports.callRecord(request.assignment.callId);
+  if (call.parentCallId && (member.role !== ROLE.Supervisor || member.assignment?.callId !== call.parentCallId ||
+      request.ownerCallId !== call.parentCallId)) throw new Error('Only the active parent Supervisor can resolve this request');
+  const target = revisionTarget(call, recipient, request.assignment, ports.maxPlanRevisions(call.instanceId), request.to);
+  if (target.taskId !== request.planRevision?.taskId || target.atRevision !== request.planRevision.atRevision) {
+    throw new Error('Stale plan revision request: pending work changed');
+  }
+  const resolvedAt = Date.now();
+  const receipt = { requestId: request.id, type: request.type, decision, callId: call.id, taskId: target.taskId };
+  if (decision === 'reject') {
+    // Cancellation already revokes all deliveries to the child. Never enqueue
+    // another response to it, but let a waiting parent settle its own work.
+    await ports.cancelCall(member, call.id, note.trim() || 'Owner rejected the extra plan revision');
+    if (call.parentCallId) {
+      const parent = ports.callRecord(call.parentCallId);
+      if (!CALL_TERMINAL.has(parent.status) && parent.status !== 'cancel-requested') {
+        ports.enqueue(member, member.assignment, { objective: parent.objective,
+          inputs: { childCallId: call.id, requestDecision: receipt, childStatus: call.status } });
+      }
+    }
+  } else {
+    const inputs = { type: request.type, taskId: target.taskId, planRevisions: target.atRevision, maxPlanRevisions: target.atRevision + 1 };
+    ports.enqueue(recipient, request.assignment, { requestId: request.id, decision, note, inputs }, 'response',
+      { id: member.id, role: member.role });
+    call.planRevisionGrant = { ...target, requestId: request.id, approvedBy: member.id, approvedAt: resolvedAt };
+  }
+  Object.assign(request, { status: 'resolved', decision, note, resolvedAt, resolvedBy: member.id });
+  return { ...receipt, status: 'resolved' };
 }

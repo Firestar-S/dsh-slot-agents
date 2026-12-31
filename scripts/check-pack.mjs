@@ -21,10 +21,12 @@ for (const version of [
   'module/supervised-team/3', 'module/validate-with-loaded-skill/2',
   'skill/sum-check/1', 'skill/sum-inverse-check/1',
   'document/slot-agents-test-brief/1', 'document/slot-agents-test-brief-alt/1',
+  'document/slot-agents-test-brief/2', 'document/slot-agents-test-brief-alt/2',
 ]) {
   examples.add(`library/${version}/definition.json`);
   examples.add(`library/${version}/manifest.json`);
   if (version.startsWith('skill/')) examples.add(`library/${version}/bin/check.mjs`);
+  if (version.startsWith('document/') && version.endsWith('/2')) examples.add(`library/${version}/document.md`);
 }
 
 const FORBIDDEN = [

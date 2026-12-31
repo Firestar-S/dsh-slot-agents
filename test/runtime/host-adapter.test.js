@@ -59,7 +59,8 @@ function harness({ created, setupCreated, permission = 'workspace-write' } = {})
   const makeAgent = (id, preset = 'safe') => {
     const state = { own: new Map(), guards: new Set(), restrictions: new Set(), sections: new Map(), preset };
     const agent = {
-      id, session: { id, header: { cwd: '/work', agentPreset: preset }, permission },
+      id, session: { id, header: { cwd: '/work', agentPreset: preset }, permission,
+        append(type, data) { assert.equal(type, 'sandbox/mode'); this.permission = data.mode; } },
       messages: [], canceled: [],
       followup(message) { this.messages.push(message); },
       cancel(cause) { this.canceled.push(cause); },
@@ -402,6 +403,60 @@ test('submission mode hides business schemas and denies stale calls without quar
   adapter.setSubmissionOnly(row, false);
   assert.deepEqual(row.agent.ctx.tools.schemas(row.agent).map(s => s.name).sort(), ['bash', 'read', 'submit_Agent']);
   assert.deepEqual(await execute(row, 'read'), { ok: true });
+  await adapter.dispose();
+});
+
+test('position permission is verified after creation, rechecked before tools, revoked across seats and safe to resume', async () => {
+  const h = harness({ setupCreated(agent, options, resume) { if (!resume) agent.session.permission = 'workspace-write'; } });
+  h.ctx.approval = { setPolicy(agent, name) { agent.session.policy = name; }, overrideOf: session => session.policy };
+  const adapter = new HostAdapter(h.ctx);
+  let allowed = false;
+  const permission = { key: 'exact-grant', preset: 'danger-full-access', mode: session => session.permission,
+    require() { if (!allowed) throw Object.assign(new Error('permission revoked'), { code: 'UNAUTHORIZED' }); } };
+  const options = id => opts(h, 'Agent', { id, positionPermission: permission, nativeTools: ['bash'],
+    tools: [tool('submit_result')], assignment: { approved: true, status: 'executing' } });
+  await assert.rejects(adapter.createRole(options('before')), /permission revoked/);
+  allowed = true;
+  const first = await adapter.createRole(options('one'));
+  const second = await adapter.resumeRole(options('two'));
+  assert.equal(h.rootAgent.session.permission, 'workspace-write');
+  for (const row of [first, second]) {
+    assert.equal(row.agent.session.permission, permission.preset);
+    assert.equal(row.agent.session.policy, 'never');
+    await execute(row, 'bash');
+  }
+  first.agent.session.policy = 'ask';
+  await assert.rejects(execute(first, 'bash'), /岗位权限已变化/);
+  first.agent.session.policy = 'never';
+  allowed = false;
+  await assert.rejects(execute(first, 'bash'), /permission revoked/);
+  adapter.refreshPosition(permission.key);
+  for (const row of [first, second]) {
+    assert.equal(row.agent.session.permission, 'read-only');
+    await assert.rejects(execute(row, 'bash'), /permission revoked/);
+    await execute(row, 'submit_result');
+  }
+  const resumed = await adapter.resumeRole(options('restored'));
+  assert.equal(resumed.agent.session.permission, 'read-only');
+  await assert.rejects(execute(resumed, 'bash'), /permission revoked/);
+  allowed = true;
+  adapter.refreshPosition(permission.key);
+  for (const row of [first, second, resumed]) await execute(row, 'bash');
+  await adapter.dispose();
+});
+
+test('a read-only position narrows full access even if the host offers no named read-only preset', async () => {
+  const h = harness({ permission: 'danger-full-access' });
+  h.ctx.approval = { setPolicy(agent, name) { agent.session.policy = name; }, overrideOf: session => session.policy };
+  const adapter = new HostAdapter(h.ctx);
+  const row = await adapter.createRole(opts(h, 'Agent', { positionPermission: {
+    preset: 'read-only', mode: session => session.permission, require() {}, key: 'reader',
+  }, nativeTools: ['read'], assignment: { approved: true, status: 'executing' } }));
+  assert.equal(row.agent.session.permission, 'read-only');
+  assert.deepEqual(h.calls.permission, []);
+  await execute(row, 'read');
+  row.agent.session.permission = 'danger-full-access';
+  await assert.rejects(execute(row, 'read'), /岗位权限已变化/);
   await adapter.dispose();
 });
 

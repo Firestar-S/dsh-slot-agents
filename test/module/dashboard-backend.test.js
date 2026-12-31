@@ -131,6 +131,23 @@ test('read model is allowlisted, links task groups/calls/ledger and distinguishe
   assert.equal(h.root.record.sessions.length, 2, 'projection does not mutate historical records');
 });
 
+test('task cards add only the working-set fields, never replacing membership with topic links', async () => {
+  const h = projectionFixture();
+  h.summary.tasks.push({ id: 'past', state: 'archived', callIds: [] });
+  h.root.context = {
+    active: () => [{ id: 'group', memory: 'cold', attention: false, finished: true, title: 'Latest report', topicId: 'past',
+      lastActivityAt: 123, pinned: false, summary: 'SECRET', callIds: ['wrong'] }],
+    history: () => [{ id: 'past', memory: 'archived', title: 'Original plan', topicId: 'past', state: 'active', transcript: 'SECRET' }],
+  };
+  const state = await dashboardReadModel(h.ctx, h.runtime, h.root);
+  const [cold, archived] = state.tasks;
+  assert.deepEqual(cold.callIds, ['call']); assert.deepEqual(state.calls[0].taskGroupIds, ['group']);
+  assert.deepEqual([cold.memory, cold.title, cold.topicId, cold.lastActivityAt, cold.finished, cold.attention, cold.pinned],
+    ['cold', 'Latest report', 'past', 123, true, false, false]);
+  assert.deepEqual([archived.title, archived.state, archived.memory], ['Original plan', 'archived', 'archived']);
+  assert.doesNotMatch(JSON.stringify(state), /SECRET/);
+});
+
 test('read model indexes shared queue ownership, pending deliveries and request permissions per snapshot', async () => {
   const h = projectionFixture();
   const ids = ['shared', 'held', 'archived', 'unowned'];

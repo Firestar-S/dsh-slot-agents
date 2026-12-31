@@ -75,7 +75,7 @@ function semanticRisks(changes) {
     if (/\/(context|text|reviewCriteria)$/.test(path) && previous && !value?.includes(previous)) {
       risks.push({ path, type: 'text-rewritten', before: previous.length, after: value?.length ?? 0 });
     }
-    if (/^\/(tools|entry|extends|uses|wiring|limits|interface|inputSchema|outputSchema|timeoutMs)(\/|$)|^\/positions\/[^/]+(\/(role|tools|skills|documents|inputs|outputs|consumes|produces|reviewCriteria)(\/|$)|$)/.test(path)) {
+    if (/^\/(tools|entry|extends|uses|wiring|limits|interface|inputSchema|outputSchema|timeoutMs)(\/|$)|^\/positions\/[^/]+(\/(role|tools|permissions|skills|documents|inputs|outputs|consumes|produces|reviewCriteria)(\/|$)|$)/.test(path)) {
       risks.push({ path, type: 'authority-or-contract' });
     }
   }
@@ -234,6 +234,11 @@ export class ModuleAuthoring {
           if (composition) checks.push({ check: 'composition', path: prefix || 'module', valid: true, order: composition.order });
         });
       } catch (error) { errors.push({ path: 'module', message: error.message }); }
+    } else if (draft.kind === 'documents') {
+      if (!draft.definition.text.isWellFormed()) errors.push({ path: 'text', message: 'Expected UTF-8 document text' });
+      if (Object.keys(draft.files).some(name => name.split('/')[0].toLowerCase() === 'document.md')) {
+        errors.push({ path: 'document.md', message: 'Reserved document file; edit the document text instead' });
+      }
     } else if (draft.kind === 'skills') draftTools(draft.definition, draft.files, errors);
     else if (draft.kind === 'tools' && !own(draft.files, draft.definition.entry)) {
       errors.push({ path: 'entry', message: 'Tool entry is missing from draft files' });

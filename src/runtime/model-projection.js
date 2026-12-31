@@ -76,6 +76,7 @@ export function callView(call) {
     ...(call.isolation ? { isolation: clone(call.isolation) } : {}),
     ...(call.authorization ? { authorization: clone(call.authorization) } : {}),
     ...(call.planRevisions ? { planRevisions: call.planRevisions } : {}),
+    ...(call.planRevisionGrant ? { planRevisionGrant: clone(call.planRevisionGrant) } : {}),
     ...(call.reviewRejections ? { reviewRejections: call.reviewRejections } : {}),
     ...(call.reviewGrants ? { reviewGrants: call.reviewGrants } : {}),
     ...(call.pendingReport ? { pendingReport: true } : {}),

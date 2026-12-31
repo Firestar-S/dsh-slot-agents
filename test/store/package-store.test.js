@@ -37,6 +37,7 @@ for (const [kind, category] of Object.entries(PACKAGE_KINDS)) {
     const { workspace, store } = await fixture(t);
     const body = definition('with/path', { format: `slot-agents/${category}`, tools: { arbitrary: { entry: 'code/tool.mjs' } } });
     if (kind === 'tools') body.entry = 'code/tool.mjs';
+    if (kind === 'documents') body.text = '# Sample 文档\n';
     const binary = Buffer.from([0, 255, 128, 10]);
     const entry = await store.put(kind, body, { files: { 'code/tool.mjs': 'throw new Error("must never run");\n', 'data/raw.bin': binary } });
     assert.equal(entry.revision, 1);
@@ -49,6 +50,7 @@ for (const [kind, category] of Object.entries(PACKAGE_KINDS)) {
     assert.equal(manifest.kind, kind);
     assert.equal(manifest.definition, 'definition.json');
     assert.equal(manifest.files['data/raw.bin'], rawHash(binary));
+    if (kind === 'documents') assert.equal(manifest.files['document.md'], rawHash(Buffer.from(body.text)));
     assert.equal(manifest.files['definition.json'], rawHash(await readFile(join(entry.packageRoot, 'definition.json'))));
     assert.equal(Object.hasOwn(manifest.files, 'manifest.json'), false);
     const { digest, ...payload } = manifest;

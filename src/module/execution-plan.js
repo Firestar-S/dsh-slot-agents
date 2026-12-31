@@ -1,6 +1,6 @@
 import { clone } from '../store/canonical.js';
 import { isEntryRole, ROLE } from '../core/roles.js';
-import { moduleLimits, normalizeModuleSpec } from './spec.js';
+import { isReadOnlyPosition, moduleLimits, normalizeModuleSpec } from './spec.js';
 import { normalizeBindings } from './ports.js';
 import { defaultToolRegistry } from '../core/tool-registry.js';
 
@@ -24,6 +24,7 @@ export function createExecutionPlan(input, toolRegistry = defaultToolRegistry) {
     if (spec.role !== ROLE.Agent && allowed.length) throw new Error(`${spec.role} cannot inherit native execution tools`);
     for (const tool of allowed) if (!toolRegistry.has(tool) && !Object.hasOwn(module.tools, tool)) throw new Error(`Unknown tool implementation ${tool} at ${name}`);
     positions[name] = { ...clone(spec), id: name, prompt: spec.context };
+    if (isReadOnlyPosition(spec)) positions[name].tools.allow = allowed.filter(tool => toolRegistry.isReadOnly(tool));
   }
   const entryRole = positions[module.entry].role;
   if (!roles[ROLE.Agent] && !(module.parallelRead && entryRole === ROLE.Supervisor && !roles[ROLE.Coordinator])) throw new Error('A module requires at least one Agent position');

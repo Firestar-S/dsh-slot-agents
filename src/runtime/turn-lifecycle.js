@@ -3,10 +3,11 @@ import { CALL_TERMINAL, DELIVERY_PENDING } from '../core/taxonomy.js';
 import { moduleLimits } from '../module/spec.js';
 import { assignmentForTask, unsettledWorkAssignments, workAssignments } from './assignments.js';
 import {
-  HANDOFF_ACTIONS, HANDOFF_OUTCOMES, classifyHandoff, handoffRetryReminder,
+  HANDOFF_ACTIONS, HANDOFF_OUTCOMES, armCorrection, clearCorrection, classifyHandoff, handoffRetryReminder,
   isModelFormatError, retryModeFor, submissionToolsFor,
 } from './handoff-policy.js';
 import { compactDiagnosis, diagnoseToolCall, failedToolCallFromMember } from './json-repair.js';
+import { correctionEvidence } from './retry-evidence.js';
 
 /** Host visibility is best effort. Runtime authorization still enforces the
  * exact retry window, even if the Host could not hide native tools. */
@@ -59,14 +60,17 @@ function readyForReport(record, call, awaiting) {
 
 /** Capture the outcome against the original assignment, before acknowledging
  * the delivery, releasing the seat or adding a retry to the queue. */
-function inspectTurn(member, event, { record, registry }) {
+function inspectTurn(member, event, ports) {
+  const { record, registry } = ports;
   const submitted = member.submitted === true;
   const delivery = record.deliveries.find(item => item.id === member.deliveryId);
   const callId = member.assignment?.callId;
   const cancelling = Boolean(callId && ['cancel-requested', 'cancelled'].includes(registry.callRecord(callId).status));
   const retryCount = delivery?.retryCount ?? 0;
   const turnError = !submitted && event.data?.reason?.kind === 'error' ? event.data.reason.error : null;
-  const failure = turnError ? String(turnError.message ?? turnError).slice(0, 2000) : null;
+  // The Host's INVALID_TOOL_ARGUMENTS message embeds the entire raw payload.
+  const invalidArgs = turnError?.code === 'INVALID_TOOL_ARGUMENTS';
+  const failure = invalidArgs ? 'INVALID_TOOL_ARGUMENTS' : turnError ? String(turnError.message ?? turnError).slice(0, 2000) : null;
   if (failure && delivery) delivery.failure = failure;
   const cleanStop = !turnError && event.data?.reason?.kind === 'completed';
   const replanning = Boolean(member.replanNeeded && !submitted && !cancelling && callId);
@@ -77,13 +81,15 @@ function inspectTurn(member, event, { record, registry }) {
     role: member.role, submitted, cancelling, handoffFailure: member.handoffFailure,
     replanning, awaiting, delivery, retries: retryCount, turnError, cleanStop,
   });
-  const formatError = isModelFormatError(turnError);
+  const formatError = invalidArgs || isModelFormatError(turnError);
   // Invalid JSON is rejected before the tool runs. Diagnose the durable attempt
   // but never echo the full attempted payload into a retry or its audit record.
-  const diagnosis = formatError ? diagnoseToolCall(failedToolCallFromMember(member), turnError) : null;
+  const correction = invalidArgs && decision.action === HANDOFF_ACTIONS.RETRY && member.role === ROLE.Agent
+    ? correctionEvidence(member, delivery, event, ports) : null;
+  const diagnosis = formatError && !invalidArgs ? diagnoseToolCall(failedToolCallFromMember(member), turnError) : null;
   return {
     submitted, delivery, callId, cancelling, retryCount, failure, replanning,
-    supervisorCall, awaiting, reportReady, decision, formatError, diagnosis,
+    supervisorCall, awaiting, reportReady, decision, formatError, diagnosis, correction,
   };
 }
 
@@ -122,9 +128,11 @@ function enqueueContinuation(enqueue, recipient, call, task, inputs) {
 }
 
 async function retryHandoff(member, turn, { record, setSubmissionOnly, enqueue }) {
-  const { delivery, retryCount, formatError, reportReady, diagnosis } = turn;
-  await setSubmissionOnly(true, member.turnToolNames ?? []);
-  const reminder = handoffRetryReminder({ role: member.role, formatError, reportReady, diagnosis });
+  const { delivery, retryCount, formatError, reportReady, diagnosis, correction } = turn;
+  if (!correction) await setSubmissionOnly(true, member.turnToolNames ?? []);
+  const reminder = correction
+    ? `The first ${correction.tool} arguments lacked a final closing brace. No tool ran. You may correct that JSON once for the exact same tool and arguments only. Never guess a missing value. If unsure, submit_request; otherwise submit_result with provenance {"retried":1,"note":"corrected JSON"} after checking the result.`
+    : handoffRetryReminder({ role: member.role, formatError, reportReady, diagnosis });
   const kind = delivery.kind ?? 'call';
   // Only a Supervisor call becomes a short continuation. Responses and Clerk
   // deliveries must retain their original payload schema and sender.
@@ -132,14 +140,16 @@ async function retryHandoff(member, turn, { record, setSubmissionOnly, enqueue }
     ? { objective: 'Continue the current call: submit its missing typed handoff; do not redo completed work.',
         inputs: { handoffReminder: { reason: reportReady ? 'report-ready' : 'missing-terminal-handoff', callId: delivery.callId ?? null } } }
     : (delivery.payload ?? delivery.envelope?.payload ?? {});
-  const next = enqueue(member, { ...delivery.assignment, retried: retryCount + 1, submissionOnly: true }, payload, kind,
+  const restriction = correction ? { correctionTool: correction.tool } : { submissionOnly: true };
+  const next = enqueue(member, { ...delivery.assignment, retried: retryCount + 1, ...restriction }, payload, kind,
     delivery.envelope?.header ? { id: delivery.envelope.header.from.id, role: delivery.envelope.header.from.role } : undefined);
+  if (correction) armCorrection(member, next, correction);
   next.reminder = reminder;
   next.retryCount = retryCount + 1;
   record.retries ??= [];
   record.retries.push({
     at: Date.now(), sessionId: member.id, role: member.role, callId: delivery.callId ?? null,
-    attempt: retryCount + 1, mode: retryModeFor({ role: member.role, reportReady }),
+    attempt: retryCount + 1, ...(correction ? { mode: 'argument-correction', tool: correction.tool } : { mode: retryModeFor({ role: member.role, reportReady }) }),
     ...(diagnosis ? { diagnosis: compactDiagnosis(diagnosis) } : {}),
   });
 }
@@ -315,6 +325,7 @@ async function reviewerFailed(member, { delivery, failure, retryCount }, ports) 
  * and submission restrictions) this member. No callback receives a runtime. */
 export async function finishRoleTurn(member, event, ports) {
   const { record, registry, ledger, revokeMember, notify, resumeSupervisor } = ports;
+  clearCorrection(member);
   const turn = inspectTurn(member, event, ports);
   const { failedRole, query } = closeDelivery(member, turn, record);
   const { decision, delivery, submitted, replanning, callId, cancelling, failure } = turn;

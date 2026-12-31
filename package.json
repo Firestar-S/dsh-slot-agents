@@ -1,6 +1,6 @@
 {
   "name": "dsh-slot-agents",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "publishConfig": {
     "access": "public",
     "registry": "https://registry.npmjs.org/"
@@ -50,12 +50,15 @@
     "library/module/validate-with-loaded-skill/2",
     "library/document/slot-agents-test-brief/1",
     "library/document/slot-agents-test-brief-alt/1",
+    "library/document/slot-agents-test-brief/2",
+    "library/document/slot-agents-test-brief-alt/2",
     "library/task-record/README.md",
     "scripts/build-dashboard.mjs",
     "scripts/migrate-modules.mjs",
     "scripts/seed-modules.mjs",
     "scripts/seed-parallel-read.mjs",
     "scripts/tool.mjs",
+    "scripts/document.mjs",
     "scripts/doctor.mjs",
     "cordis.patch.yml",
     "README.md",
@@ -94,6 +97,7 @@
     "test:persistence": "node scripts/verify-summary.mjs persistence -- node --test test/module/store.test.js test/store/*.test.js",
     "module:seed": "node scripts/seed-modules.mjs",
     "tool": "node scripts/tool.mjs",
+    "document": "node scripts/document.mjs",
     "module:migrate": "node scripts/migrate-modules.mjs",
     "check:boundaries": "node scripts/check-boundaries.mjs",
     "check:pack": "node scripts/check-pack.mjs",

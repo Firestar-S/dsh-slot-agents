@@ -69,13 +69,13 @@ test('user brake blocks only new Coordinator work, not ongoing handoffs or answe
   await assert.rejects(dispatchTool({}, root, supervisor, 'select_task', {}), /Only Coordinator/);
 });
 
-test('pause ownership is distinct from router admission; mixed owners keep a shared call eligible', async () => {
+test('new calls use the current focus, not instance history; mixed owners keep a shared call eligible', async () => {
   const tasks = { paused: { id: 'paused', control: { pausedAt: 1 } }, cancelled: { id: 'cancelled', control: { cancelledAt: 1 } }, active: { id: 'active' } };
   const root = { record: {}, context: {
     current: () => ['paused', 'active'], forInstance: id => [id], forCall: id => [id], task: id => tasks[id],
   } };
   const ports = { admit: (run, ids) => ({ value: run(), ids }), call: args => args.instanceId, promote: args => args.callId };
-  assert.deepEqual(await dispatchTool(ports, root, coordinator, 'call_module', { instanceId: 'paused' }), { value: 'paused', ids: ['paused'] });
+  assert.deepEqual(await dispatchTool(ports, root, coordinator, 'call_module', { instanceId: 'paused' }), { value: 'paused', ids: undefined });
   for (const name of ['reactivate_group', 'retry_instantiation']) {
     await assert.rejects(dispatchTool(ports, root, coordinator, name, { instanceId: 'paused' }), /Task paused is paused/);
   }

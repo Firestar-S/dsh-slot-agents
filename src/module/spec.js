@@ -1,5 +1,6 @@
 import { clone } from '../store/canonical.js';
 import { ALL_ROLES, isEntryRole, ROLE } from '../core/roles.js';
+import { FILE_EDITING_TOOLS } from '../core/taxonomy.js';
 import { normalizeDisplayName } from '../core/names.js';
 import { normalizeExactRef, normalizePorts, validatePortName } from './ports.js';
 
@@ -33,8 +34,14 @@ const text = (value, label, fallback = '') => {
   return value ?? fallback;
 };
 const identityKeys = ['format', 'version', 'id', 'title', 'description', 'tags'];
-const configKeys = ['role', 'context', 'skills', 'documents', 'tools', 'inputs', 'outputs', 'reviewCriteria', 'displayName'];
+const configKeys = ['role', 'context', 'skills', 'documents', 'tools', 'permissions', 'inputs', 'outputs', 'reviewCriteria', 'displayName'];
+const permissionPresets = ['inherit', 'read-only', 'workspace-write', 'danger-full-access'];
 const REVIEW_CRITERIA_LIMIT = 8192;
+
+/** A read-only position narrows its own grants, never its siblings or the signed call. */
+export function isReadOnlyPosition(spec, callReadOnly = false) {
+  return callReadOnly === true || spec?.permissions?.preset === 'read-only';
+}
 
 function identity(value, format) {
   assert(value.format === format && value.version === SPEC_VERSION, `unsupported ${format} format/version`);
@@ -63,6 +70,15 @@ function positionConfig(value, label, partial = false) {
     assert(seen.size === result[key].length, `${label}.${key} has duplicate references`);
   }
   if (!partial || own(value, 'tools')) result.tools = toolPolicy(value.tools, `${label}.tools`);
+  // Omission must leave existing signed module definitions byte-for-byte unchanged.
+  if (own(value, 'permissions')) {
+    assert(result.role === ROLE.Agent, `${label}.permissions is only valid on an Agent position`);
+    checkKeys(value.permissions, ['preset'], `${label}.permissions`);
+    const { preset } = value.permissions;
+    assert(own(value.permissions, 'preset') && permissionPresets.includes(preset),
+      `${label}.permissions.preset must be one of ${permissionPresets.join(', ')}`);
+    result.permissions = { preset };
+  }
   for (const key of ['inputs', 'outputs']) if (!partial || own(value, key)) result[key] = normalizePorts(value[key] ?? {}, `${label}.${key}`);
   if (!partial || own(value, 'displayName')) {
     const displayName = normalizeDisplayName(value.displayName, `${label}.displayName`);
@@ -255,4 +271,10 @@ export function createSupervisedModuleSpec({ id = 'supervised-team', title, cont
   return normalizeModuleSpec({ format: MODULE_FORMAT, version: SPEC_VERSION, id, ...(title === undefined ? {} : { title }), positions: {
     supervisor: { role: ROLE.Supervisor, context }, reviewer: { role: ROLE.Reviewer }, provisioner: { role: ROLE.Provisioner }, worker: { role: ROLE.Agent, tools },
   }, entry: 'supervisor' });
+}
+
+/** Authoring template only. Normalization, compilation and restoration never
+ * add grants to an explicit allow-list, including an intentionally empty one. */
+export function createFileEditingModuleSpec({ tools = { allow: [...FILE_EDITING_TOOLS], deny: [] }, ...options } = {}) {
+  return createSupervisedModuleSpec({ ...options, tools });
 }

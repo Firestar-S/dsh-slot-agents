@@ -68,6 +68,10 @@ export async function dashboardReadModel(ctx, runtime, root) {
     issues = [{ kind: 'unknown', owner: '管理员', title: '无法读取完整恢复依据', next: '保留现场并刷新检查。确认工作状态前不要重复派发。' }];
   }
   const taskRows = status.tasks ?? [];
+  // Enrich this snapshot by ID only. Topic membership is a display preference,
+  // never a source of ownership, controls, or access to another task's output.
+  const cards = new Map([...(root.context?.active?.() ?? []), ...(root.context?.history?.() ?? [])]
+    .map(card => [card.id, card]));
   const recordsById = new Map((record.moduleCalls ?? []).map(call => [call.id, call]));
   const queueByCall = new Map();
   for (const instance of status.instances ?? []) {
@@ -131,7 +135,10 @@ export async function dashboardReadModel(ctx, runtime, root) {
     const runtimeBusy = !!(member?.busy || member?.assignment);
     const busy = live ? !!(runtimeBusy || queued || (hostStatus !== null && hostStatus !== 'idle')) : null;
     const callStatus = callById.get(descriptor.callId ?? member?.assignment?.callId)?.status ?? null;
+    const repeatedFailure = live && !status.paused && !status.userPaused && status.enabled && ['running', 'validating'].includes(callStatus)
+      ? root.monitor?.repeatedFailures?.warning(member) : null;
     return { ...pick(descriptor, ['id', 'role', 'instanceId', 'ownerId', 'position', 'displayName', 'callId']), role: descriptor.role ?? null,
+      ...(repeatedFailure ? { repeatedFailure: pick(repeatedFailure, ['tool', 'period', 'repeats']) } : {}),
       live, historical: !live, status: hostStatus, busy, available: live && hostStatus === 'idle' && busy === false,
       ...sessionState({ live, hostStatus, runtimeBusy, pendingDeliveries, callStatus,
         rootEnabled: status.enabled, rootPaused: status.paused }),
@@ -149,6 +156,7 @@ export async function dashboardReadModel(ctx, runtime, root) {
   }));
   const taskView = task => ({
     ...pick(task, ['id', 'state', 'createdAt', 'archivedAt', 'provisional', 'callIds', 'instanceIds']),
+    ...pick(cards.get(task.id) ?? task, ['memory', 'attention', 'finished', 'title', 'topicId', 'lastActivityAt', 'pinned']),
     paused: Boolean(task.control?.pausedAt), cancelled: Boolean(task.control?.cancelledAt),
     pausedAt: task.control?.pausedAt ?? null, pausedBy: task.control?.pausedBy ?? null, pauseReason: task.control?.pauseReason ?? null,
     cancelledAt: task.control?.cancelledAt ?? null, cancelledBy: task.control?.cancelledBy ?? null, cancelReason: task.control?.cancelReason ?? null,
@@ -156,7 +164,7 @@ export async function dashboardReadModel(ctx, runtime, root) {
   });
   return { ...pick(status, ['rootId', 'version', 'enabled', 'paused', 'pauseReason', 'userPaused']),
     issues, deferredWorkers: [...(root.deferredWorkers ?? [])], tasks: taskRows.map(taskView),
-    instances: (status.instances ?? []).map(instance => ({ ...pick(instance, ['id', 'alias', 'ownerId', 'ownerGroupId', 'status', 'activeCallIds', 'queuedCallIds', 'contextPressure']),
+    instances: (status.instances ?? []).map(instance => ({ ...pick(instance, ['id', 'alias', 'ownerId', 'ownerGroupId', 'status', 'activeCallIds', 'queuedCallIds']),
       canRetryInstantiation: status.enabled === true && status.paused !== true && instance.ownerId === root.id && instance.status === 'creating' && !!runtime.members?.get(record.rootProvisionerId) &&
         !pendingInstances.has(instance.id) })),
     calls, sessions,
@@ -165,6 +173,7 @@ export async function dashboardReadModel(ctx, runtime, root) {
       const recipient = runtime.members?.get(request.from);
       const call = request.assignment?.callId ? callById.get(request.assignment.callId) : null;
       return { ...pick(request, ['id', 'from', 'to', 'type', 'reason', 'evidence', 'options', 'status', 'decision', 'note']), assignment: assignment(request.assignment),
+        ...(request.type === 'plan-revision-budget' && request.planRevision ? { planRevision: pick(request.planRevision, ['taskId', 'atRevision']) } : {}),
         canResolve: status.enabled === true && status.paused !== true && request.to === root.id && request.status === 'open' && recipient?.rootId === root.id &&
           (!request.assignment?.callId || (!!call && !CALL_TERMINAL.has(call.status) && call.status !== 'cancel-requested')) };
     }),

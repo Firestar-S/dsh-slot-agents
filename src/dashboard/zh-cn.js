@@ -89,6 +89,7 @@ export const saApiErrorLabel = (status, message) => {
 };
 
 export const saAssetKindLabel = value => saZhLabel({ modules: '模块', skills: '技能', documents: '文档', tools: '独立工具包' }, value);
+export const saPermissionLabel = value => saZhLabel({ 'read-only': '只读', 'workspace-write': '工作区可写', 'danger-full-access': '完全访问' }, value);
 export const saPortTypeLabel = value => saZhLabel({
   string: '字符串', text: '文本', number: '数字', integer: '整数', boolean: '布尔值', object: '对象', array: '数组',
   enum: '枚举', json: 'JSON', document: '文档', skill: '技能', artifact: '产物', agent: '代理', module: '模块', opaque: '不透明类型',

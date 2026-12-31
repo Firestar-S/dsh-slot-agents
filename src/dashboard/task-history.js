@@ -26,6 +26,7 @@ export async function readAttributedTaskHistory(query, root, taskId, { offset = 
       if (observed.session.cwd !== expected) throw new Error('历史事件工作区不匹配');
       const event = observed.target;
       if (!historyTypes.has(event.type)) continue;
+      if (event.type === 'user/message' && (event.data?.message?.source ?? event.data?.source)?.kind === 'slot-agents-recall') continue;
       const chars = Array.from(historyText(event)), truncated = chars.length > 12000;
       if (truncated) errors.push({ code: 'EVENT_TEXT_TRUNCATED', seq });
       events.push({ seq, type: event.type, time: event.time ?? null, text: chars.slice(0, 12000).join(''), truncated, totalCharacters: chars.length, untrusted: true });

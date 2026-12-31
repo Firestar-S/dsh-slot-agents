@@ -133,7 +133,10 @@ export class RecoveryAdmin {
       for (const request of root.record.requests) if (request.assignment?.callId === callId && request.status === 'open') request.status = 'abandoned';
     }
     const beforeDrain = inspectRecovery({ ...root, members: runtime.members });
-    if (beforeDrain.canResumeQueued) { root.record.paused = false; root.record.pauseReason = null; root.record.pauseNotice = null; }
+    if (beforeDrain.canResumeQueued) {
+      if (root.record.paused) root.monitor?.resetRunning?.();
+      root.record.paused = false; root.record.pauseReason = null; root.record.pauseNotice = null;
+    }
     root.record.recoveries ??= [];
     root.record.recoveries.push({ ...plan, at: Date.now(), ...(fingerprint ? { userConfirmed: true, fingerprint } : {}) });
     if (!root.record.paused && !root.record.userPaused) await runtime.drainQueuedCalls(root);

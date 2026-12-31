@@ -1,6 +1,8 @@
 import { clone } from '../store/canonical.js';
 import { ROLE } from '../core/roles.js';
 import { createExecutionPlan } from '../module/execution-plan.js';
+import { isReadOnlyPosition } from '../module/spec.js';
+import { defaultToolRegistry } from '../core/tool-registry.js';
 
 const token = task => ({ revision: task.revision, hash: task.hash });
 
@@ -118,11 +120,13 @@ export async function dispatchWork(runtime, root, call, work, worker) {
   // review projection is built, do not silently widen the signed tool list.
   const declared = work.definition.context.executionTools;
   const extras = worker.packageTools?.map(tool => tool.name) ?? [];
-  if (call.readOnly) {
-    if (extras.some(name => declared.includes(name))) throw new Error('Read-only work cannot execute package tools');
-  } else if (extras.some(name => !declared.includes(name))) throw new Error('Package tool names must be included in reviewed execution capabilities');
   const position = root.registry.instance(call.instanceId).module.positions[worker.position] ?? worker.capability;
   if (!position) throw new Error(`Unknown module position ${worker.position}`);
+  if (isReadOnlyPosition(position, call.readOnly)) {
+    if (extras.some(name => declared.includes(name))) throw new Error('Read-only work cannot execute package tools');
+    const registry = root.toolRegistry ?? defaultToolRegistry;
+    if (declared.some(name => !registry.isReadOnly(name))) throw new Error('Read-only work requires read-only Host tools');
+  } else if (extras.some(name => !declared.includes(name))) throw new Error('Package tool names must be included in reviewed execution capabilities');
   // Durable recall pointer: even after the seat is retired, Clerk can read this
   // exact session by id without scanning workspace history.
   const assignment = (call.assignments ?? []).find(item => item.taskId === work.id);

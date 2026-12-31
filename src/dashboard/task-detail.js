@@ -229,14 +229,20 @@ export function TaskConversation({ rootId, taskId, request, onError, onOpenSessi
       gapBlock, errorBlock, note) : null);
 }
 
-export function TaskDetail({ rootId, task, calls = [], deliveries = [], requests = [], request, onError, onOpenSession, onChanged, onArchive }) {
+export function TaskDetail({ rootId, task, calls = [], deliveries = [], requests = [], request, onError, onOpenSession, onChanged, onArchive,
+  topics = [], preference, preferenceBusy = false }) {
   const [rawOpen, setRawOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [controlError, setControlError] = useState('');
   const [notice, setNotice] = useState('');
   const [cancelPreview, setCancelPreview] = useState(null);
+  const [mergeTarget, setMergeTarget] = useState('');
   if (!task) return h('div', { className: 'sa-empty' }, '请选择一个用户任务。');
   const taskId = task.id;
+  const topicId = task.topicId || taskId;
+  const topic = topics.find(item => item.id === topicId);
+  const destinations = topics.filter(item => item.id !== topicId && item.id !== taskId && !item.provisional);
+  const target = destinations.find(item => item.id === mergeTarget);
   const archived = task.state === 'archived';
   const cancelled = taskCancelled(task);
   const paused = taskPaused(task);
@@ -298,7 +304,8 @@ export function TaskDetail({ rootId, task, calls = [], deliveries = [], requests
         h('h2', { className: 'sa-detail-title' }, label),
         h('div', { className: 'sa-detail-meta' },
           StatusPill({ tone: meta.tone, label: meta.label }),
-          archived ? h('span', { className: 'sa-conv-tag' }, '已归档') : null,
+          archived ? h('span', { className: 'sa-conv-tag' }, '只读') : task.memory === 'cold' ? h('span', { className: 'sa-conv-tag' }, '休眠') : null,
+          task.pinned ? h('span', { className: 'sa-conv-tag' }, '已固定') : null,
           h('span', null, `任务 ${shortId(task.id)}`),
           h('span', null, `创建 ${tdTime(task.createdAt)}`),
           task.provisional ? h('span', { className: 'sa-conv-tag' }, '待派发') : null,
@@ -310,10 +317,20 @@ export function TaskDetail({ rootId, task, calls = [], deliveries = [], requests
         !archived ? h('div', { className: 'sa-detail-note' },
           cancelled ? '任务已中止；在途调用需要单独处理，之后可归档。'
             : paused ? `已暂停：不再发起新调用/查询/实例；在途调用继续，未启动的排队调用已挂起${held ? `（${held} 个）` : ''}。`
+              : phase === 'confirm' ? '手动确认会接受尚未验收的输出并归档此项工作。休眠不会自动验收。'
               : '暂停只阻止新派发；在途调用会继续，未启动的排队调用会挂起。') : null,
         controlError ? h('p', { className: 'sa-control-error', role: 'alert' }, controlError) : null,
         notice ? h('p', { className: 'sa-control-notice', role: 'status' }, notice) : null,
-        cancelPreview ? h('section', { className: 'sa-control-preview', 'aria-label': '中止任务预览' },
+        topic ? h('div', { className: 'sa-muted' }, `话题：${topic.label}`) : null,
+        !archived && !task.provisional && preference ? h('div', { className: 'sa-workbench-toolbar sa-section-gap' },
+          tdButton(task.pinned ? '取消固定' : '固定', () => preference(taskId, { pinned: !task.pinned }), busy || preferenceBusy),
+          topicId !== taskId || topic?.count > 1 ? tdButton('拆为独立话题', () => preference(taskId, { topicId: taskId }), busy || preferenceBusy) : null,
+          destinations.length ? h('select', { 'aria-label': '选择要并入的话题', value: target?.id ?? '', disabled: busy || preferenceBusy,
+            onChange: event => setMergeTarget(event.target.value) },
+            h('option', { value: '' }, '选择要并入的话题…'),
+            destinations.map(item => h('option', { key: item.id, value: item.id }, `${item.label.slice(0, 60)} · ${shortId(item.id)}`))) : null,
+          destinations.length ? tdButton('并入话题', () => preference(taskId, { topicId: target.id }), busy || preferenceBusy || !target) : null) : null,
+        !archived && cancelPreview ? h('section', { className: 'sa-control-preview', 'aria-label': '中止任务预览' },
           h('h4', null, '中止任务预览 · 人工确认'),
           h('p', null, `未启动排队调用：${cancelPreview.cancelable?.length ?? 0} 个；共享保留：${cancelPreview.shared?.length ?? 0} 个；在途调用（不会自动取消）：${cancelPreview.inFlight?.length ?? 0} 个。`),
           h('p', null, '中止只停止新派发并取消未启动的排队调用；不承诺回滚外部效果，在途调用需要单独处理。'),
@@ -327,9 +344,9 @@ export function TaskDetail({ rootId, task, calls = [], deliveries = [], requests
             tdButton('确认中止', confirmCancel, busy, 'sm warn'),
             tdButton('取消预览', () => { if (!busy) setCancelPreview(null); }, busy))) : null),
       h('div', { className: 'sa-detail-actions' },
-        !archived && !cancelled ? tdButton(paused ? '恢复任务' : '暂停任务', paused ? resume : pause, busy, paused ? 'sm primary' : 'sm warn') : null,
-        !archived && !cancelled ? tdButton('中止任务…', openCancel, busy, 'sm warn') : null,
-        !archived && archiveFromDetail && typeof onArchive === 'function' ? tdButton(archiveLabel, archive, busy, phase === 'confirm' ? 'sm primary' : 'sm') : null,
+        !archived && !cancelled ? tdButton(paused ? '恢复任务' : '暂停任务', paused ? resume : pause, busy || preferenceBusy, paused ? 'sm primary' : 'sm warn') : null,
+        !archived && !cancelled ? tdButton('中止任务…', openCancel, busy || preferenceBusy, 'sm warn') : null,
+        !archived && archiveFromDetail && typeof onArchive === 'function' ? tdButton(archiveLabel, archive, busy || preferenceBusy, 'sm') : null,
         onOpenSession ? tdButton('打开主会话', () => onOpenSession()) : null)),
     h(TaskConversation, { rootId, taskId: task.id, request, onError, onOpenSession }),
     h('section', { className: 'sa-raw-dossier', 'aria-label': '原始任务档案' },

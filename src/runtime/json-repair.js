@@ -105,6 +105,54 @@ export function toolCallsFromAttempt(events = []) {
   return [...calls.values()].filter(call => call.name || call.text);
 }
 
+// Unlike the diagnostic extractor, require one closed native file block, an
+// exact stream match and the Host's explicit pre-dispatch error. Never infer an
+// authorization from a free-text parser error, partial stream or guessed value.
+export function rejectedFileArguments(stream) {
+  if (!Array.isArray(stream) || stream.length > 4096) return null;
+  const finish = stream.at(-1)?.chunk;
+  const failure = finish?.reason?.failure;
+  if (stream.at(-1)?.type !== 'chunk' || finish?.type !== 'finish' || finish.reason?.kind !== 'error' ||
+      failure?.code !== 'INVALID_TOOL_ARGUMENTS') return null;
+  let block, index = 0, id, tool, text = '', closed = false;
+  for (const item of stream.slice(0, -1)) {
+    if (closed) return null;
+    if (item.type === 'tool-call-chunks') {
+      if (block !== 'tool-call' || item.index !== index || !item.id || typeof item.id !== 'string' ||
+          !Array.isArray(item.args) || !item.args.length || item.args.some(s => typeof s !== 'string')) return null;
+      id ??= item.id; tool ??= item.name;
+      if (id !== item.id || (item.name !== undefined && item.name !== tool)) return null;
+      for (const part of item.args) {
+        if (text.length + part.length > 65536) return null;
+        text += part;
+      }
+      continue;
+    }
+    if (['text', 'reasoning'].includes(block) && item.type === `${block}-chunks` && item.index === index) continue;
+    const chunk = item.chunk;
+    if (item.type !== 'chunk' || chunk?.index !== index) return null;
+    if (!block && chunk.type === 'block-start' && ['text', 'reasoning', 'tool-call'].includes(chunk.blockType)) {
+      block = chunk.blockType;
+    } else if (block && chunk.type === 'block-end' && chunk.block?.type === block) {
+      if (block === 'tool-call') {
+        if (!id || chunk.block.id !== id || chunk.block.name !== tool || chunk.block.arguments !== text) return null;
+        closed = true;
+      }
+      block = null; index++;
+    } else return null;
+  }
+  if (!closed || !['read', 'write', 'edit'].includes(tool)) return null;
+  const repair = repairJsonClosers(text);
+  if (!repair.ok || repair.appended !== '}') return null;
+  const args = JSON.parse(repair.repaired);
+  // Reject duplicate keys and noncanonical escapes, but permit ordinary
+  // JSON whitespace outside string values.
+  const compact = repair.repaired.replace(/"(?:[^"\\]|\\.)*"|[\t \n\r]+/g, token => token.startsWith('"') ? token : '');
+  if (!args || typeof args.file_path !== 'string' || !args.file_path.trim() || args.sandbox_permissions !== undefined ||
+      JSON.stringify(args) !== compact) return null;
+  return { failure, correction: { tool, args } };
+}
+
 /** The last tool call in the most recent failed attempt, if the Host retained it. */
 export function failedToolCallFromMember(member) {
   let events;
