@@ -12,6 +12,7 @@ import Schema from '@deepseek-ai/schemastery';
 import { createToolRegistry, HOST_TOOL_EFFECTS } from './core/tool-registry.js';
 import { CapabilityPolicies } from './runtime/capability-policies.js';
 import { positionGrantDomain, PositionPermissions } from './runtime/position-permissions.js';
+import { workspaceScope } from './runtime/workspace-scope.js';
 
 export const Config = Schema.object({
   globalLibrary: Schema.string().default('').description('可选的共享资料库绝对路径。仅供读取；留空不跨工作区检索。'),
@@ -19,9 +20,10 @@ export const Config = Schema.object({
     name: Schema.string().required(), description: Schema.string(),
     effects: Schema.array(Schema.union(HOST_TOOL_EFFECTS.map(effect => Schema.const(effect)))).required(),
   })).default([]).description('显式允许 Agent 岗位使用的宿主工具；请核实全部副作用。'),
+  allowUnsafeSessionAutoResume: Schema.boolean().default(false).description('允许在已加载 DSH session-auto-resume 的配置档中运行。角色是普通顶层会话，自动续跑可能绕过 Slot Agents 的不确定结果保护；仅在明确接受风险时开启。'),
 });
 
-export const inject = ['commands', 'agents', 'agentPresets', 'storageDomain', 'systemPrompt', 'tools', 'permissionPresets', 'approval', 'timer', 'sessionQuery'];
+export const inject = ['commands', 'agents', 'agentPresets', 'storageDomain', 'systemPrompt', 'tools', 'permissionPresets', 'approval', 'sessionData', 'sessionQuery'];
 let activeRuntime = null;
 export function currentRuntime() { return activeRuntime; }
 
@@ -36,19 +38,39 @@ export function defaultRootModule() {
 
 /** Native module Host lifecycle. Existing legacy roots are never rewritten. */
 export async function apply(ctx, config = {}) {
+  const optional = name => { try { return ctx.get?.(name); } catch { return undefined; } };
+  if (!config.allowUnsafeSessionAutoResume && optional('sessionAutoResume')) {
+    throw new Error('Slot Agents 的角色会话不能安全地与 DSH session-auto-resume 同时启用；请关闭该实验 bundle，或在明确接受风险后设置 allowUnsafeSessionAutoResume: true');
+  }
   const toolRegistry = createToolRegistry(config.hostTools);
   const anchor = await AnchorStore.open(ctx);
   let grants;
   try { grants = await ctx.storageDomain.open(positionGrantDomain); }
   catch (error) { await anchor.close(); throw error; }
-  const workspaceOf = agent => agent.session?.header?.cwd ?? process.cwd();
+  const scopeOf = agent => workspaceScope(ctx, agent);
+  const workspaceOf = agent => scopeOf(agent).cwd;
+  const locate = async (rootId, agent) => {
+    for (const workspace of scopeOf(agent).locations) {
+      if (await ModuleStore.exists({ workspace, rootId })) return workspace;
+    }
+    return null;
+  };
   const roots = {
     async initialize(rootId, agent, module) {
-      const workspace = workspaceOf(agent), key = await anchor.ensureKey(rootId);
-      return ModuleStore.initialize({ workspace, rootId, key, anchor, module, cwd: workspace });
+      const scope = scopeOf(agent), key = await anchor.ensureKey(rootId);
+      return ModuleStore.initialize({ workspace: scope.directory, rootId, key, anchor, module, cwd: scope.cwd });
     },
-    open: (rootId, agent) => ModuleStore.discover({ workspace: workspaceOf(agent), rootId, anchor }),
-    exists: (rootId, agent) => ModuleStore.exists({ workspace: workspaceOf(agent), rootId }),
+    async open(rootId, agent) {
+      const workspace = await locate(rootId, agent);
+      return workspace ? ModuleStore.discover({ workspace, rootId, anchor }) : null;
+    },
+    async exists(rootId, agent) {
+      return Boolean(await locate(rootId, agent));
+    },
+    async needsRecovery(rootId, agent) {
+      const workspace = await locate(rootId, agent);
+      return workspace ? ModuleStore.needsRecovery({ workspace, rootId, anchor }) : false;
+    },
   };
   const capabilityPolicies = new CapabilityPolicies();
   const runtime = new ModuleRuntime(ctx, { roots, toolRegistry, capabilityPolicies,
@@ -61,7 +83,7 @@ export async function apply(ctx, config = {}) {
     apiVersion: 1,
     capabilities: capabilityPolicies,
   }));
-  const starts = new Map(), gates = new WeakSet(), gateDisposers = [];
+  const starts = new Map(), gates = new WeakSet(), gateDisposers = [], stoppedRoots = new Set();
   const isRoleSession = id => runtime.isRoleSession(id) || runtime.adapter.isRoleSession?.(id) === true;
   let closed = false, recovery = Promise.resolve();
   ctx.effect(() => async () => {
@@ -135,6 +157,7 @@ export async function apply(ctx, config = {}) {
     // Lazy roots must exist before the first human pre-step after reopening.
     // The request hook runs too late to contribute history to that same step.
     gateDisposers.push(agent.ctx.on('agent/pre-step', async (payload, next) => {
+      if (!closed && payload.messages?.some(message => message.source?.kind === 'user')) stoppedRoots.delete(id);
       if (!closed && !isRoleSession(id) && !runtime.roots.has(id) &&
           payload.messages?.some(message => message.source?.kind === 'user') && presetAgent(agent)) await restore(agent);
       return next();
@@ -159,6 +182,7 @@ export async function apply(ctx, config = {}) {
   };
   const auto = async agent => {
     if (!agent || isRoleSession(agent.id) || runtime.roots.has(String(agent.id))) return;
+    if (stoppedRoots.has(String(agent.id))) return;
     try { await restore(agent); }
     catch (error) { console.error('[slot-agents module] restore/start failed; legacy sessions require a new session:', error); }
   };
@@ -172,14 +196,39 @@ export async function apply(ctx, config = {}) {
     recovery = recovery.then(async () => {
       if (!pending()) return;
       if (await roots.exists(rootId, agent)) {
-        if (!pending() || !await ModuleStore.needsRecovery({ workspace: workspaceOf(agent), rootId, anchor })) return;
+        if (!pending() || !await roots.needsRecovery(rootId, agent)) return;
       } else if (!presetAgent(agent) || started(agent)) return;
       if (pending()) await auto(agent);
     }).catch(error => console.error('[slot-agents module] recovery discovery failed:', error));
   };
+  // Roles must never inherit the new root-Session Team default. The Team
+  // default listener runs on agent/created and only skips when an explicit
+  // selection exists; setEnabled(false) itself is a no-op for an unset role.
+  // Prepend an explicit false record, then flush it before that listener.
+  ctx.on('agent/created', async ({ agent }) => {
+    if (!isRoleSession(agent.id)) return;
+    const teams = optional('agentTeams');
+    if (!teams) return;
+    agent.session.append('team/mode', { enabled: false });
+    const sessions = optional('sessions');
+    if (typeof sessions?.flush === 'function') await sessions.flush(agent.session);
+  }, { prepend: true });
   ctx.on('agent/created', ({ agent }) => { observe(agent); });
   ctx.on('agent-preset/selected', (id, preset) => { if (preset === 'slot-agents-worker') void auto(ctx.agents.get(String(id))); });
   ctx.on('session/event', (session, event) => { if (event.type === 'turn/end') void auto(ctx.agents.get(String(session.id))); });
+  // DSH 0.4 uses these seams before archiving or permanently deleting a
+  // Session. Declare running Slot Agents work and release every owned role
+  // Agent handle when DSH asks the Session owners to stop.
+  ctx.on('workspace/session-activity', async (request, next) => {
+    const items = runtime.sessionActivity(request?.sessionId);
+    const activities = (await next?.()) ?? [];
+    return items.length ? [...activities, { kind: 'slot-agents', items }] : activities;
+  });
+  ctx.on('workspace/session-stop', async request => {
+    const ids = Array.isArray(request?.sessionIds) ? request.sessionIds.map(String) : [];
+    if (!ids.length) return;
+    for (const rootId of await runtime.stopSessions(ids, 'DSH session stopped') ?? []) stoppedRoots.add(rootId);
+  });
   installModuleDashboard(ctx, runtime, {
     initialize, workspaceOf, slotAgentsPreset: presetAgent,
     async restoreRoot(id) {

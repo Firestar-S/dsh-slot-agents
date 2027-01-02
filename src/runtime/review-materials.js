@@ -1,6 +1,7 @@
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { executionDirectory } from './workspace-scope.js';
 
 // Only typed evidence slots confer a review reference. Do not follow paths
 // mentioned in prose, feedback, arbitrary outputs or a clarification reply.
@@ -72,7 +73,7 @@ export async function inspectReviewArtifact(root, member, { path, maxBytes = 819
   }
   if (typeof path !== 'string' || !path.trim() || path.includes('\0')) throw new Error('Artifact path required');
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 16384 || !Number.isSafeInteger(offset) || offset < 0) throw new Error('Invalid artifact byte range');
-  const base = resolve(root.store.workspace), requested = resolve(base, path), name = relative(base, requested);
+  const base = resolve(executionDirectory(root)), requested = resolve(base, path), name = relative(base, requested);
   const parts = name.split(sep);
   if (!name || isAbsolute(name) || parts.includes('..') || name.includes(':')) throw new Error('Artifact path escapes the workspace');
   if (/^library\/task-record(?:\/|$)/i.test(parts.join('/')) || parts.some(part => /[. ]$|[\x00-\x1f]/.test(part))) {

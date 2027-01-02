@@ -71,15 +71,19 @@ test('search continuation freezes time and exact reads require visible receipts 
   await assert.rejects(history.search({ offset: 1 }), /receiptId/);
   await assert.rejects(history.read({ receiptId: result.receiptId, sessionId: 'foreign', seq: 1 }), /not seen/);
 });
-test('exact read rejects changed content or workspace and forged source hash', async () => {
+test('exact read follows a scoped session across directory moves and rejects changed content, identity or hash', async () => {
   const { history, service, rows } = fixture();
   const result = await history.search({ query: 'archived' });
   const card = result.cards[0];
-  rows.find(row => row.sessionId === card.sessionId && row.seq === card.seq).text += 'tampered';
-  await assert.rejects(history.read({ receiptId: result.receiptId, sessionId: card.sessionId, seq: card.seq }), /content mismatch/);
   const target = service.readEvent;
-  service.readEvent = async args => ({ ...await target(args), session: { id: args.sessionId, cwd: '/secret' } });
-  await assert.rejects(history.read({ receiptId: result.receiptId, sessionId: card.sessionId, seq: card.seq }), /workspace mismatch/);
+  service.readEvent = async args => ({ ...await target(args), session: { id: args.sessionId, cwd: '/another-directory' } });
+  const moved = await history.read({ receiptId: result.receiptId, sessionId: card.sessionId, seq: card.seq });
+  assert.ok(moved.content.includes('archived'));
+  rows.find(row => row.sessionId === card.sessionId && row.seq === card.seq).text += 'tampered';
+  service.readEvent = target;
+  await assert.rejects(history.read({ receiptId: result.receiptId, sessionId: card.sessionId, seq: card.seq }), /content mismatch/);
+  service.readEvent = async args => ({ ...await target(args), session: { id: 'foreign-session', cwd: '/work' } });
+  await assert.rejects(history.read({ receiptId: result.receiptId, sessionId: card.sessionId, seq: card.seq }), /identity mismatch/);
   assert.equal(history.validateSources([result.receiptId], [{ ...card, hash: sha256('fabricated') }]), false);
 });
 test('bounded scans and backend failures stay incomplete, not authoritative absence', async () => {

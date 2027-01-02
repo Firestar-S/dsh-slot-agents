@@ -56,8 +56,9 @@ import { ModuleAuthoring } from '../module/authoring.js';
 import { resolveHandle } from './module-peers.js';
 import { allowsCorrectionTool, submissionToolsFor, terminalToolFor } from './handoff-policy.js';
 import { CapabilityPolicies, formatCapabilityDenial, normalizeAuthorization } from './capability-policies.js';
+import { executionDirectory } from './workspace-scope.js';
 
-export const MODULE_RUNTIME_VERSION = '0.11.0';
+export const MODULE_RUNTIME_VERSION = '0.12.0';
 const uid = prefix => `${prefix}-${randomUUID()}`;
 const token = task => ({ revision: task.revision, hash: task.hash });
 // Per-turn tool budgets keep a role that keeps probing from monopolizing the
@@ -392,7 +393,8 @@ export class ModuleRuntime {
     const admitted = [];
     try {
       const record = store.record;
-      const root = { id, agent, store, record, ledger: new NativeLedger(record), library: this.libraryFactory(store.workspace), registry: new ModuleInstances(record), pending: [] };
+      const root = { id, agent, store, record, cwd: executionDirectory({ agent, record, store }),
+        ledger: new NativeLedger(record), library: this.libraryFactory(store.workspace), registry: new ModuleInstances(record), pending: [] };
       root.context = new TaskContext(record, { events: () => agent.session?.snapshotEvents?.() });
       root.history = this.ctx.sessionQuery?.filterSessions ? new ClerkHistory(this.ctx, {
         workspace: store.workspace, rootId: id, since: record.createdAt,
@@ -911,7 +913,7 @@ export class ModuleRuntime {
       if (member.explicitContext) {
         if (call.isolation.resultRefs) resolveResultRefs(root, call.ownerId, call.isolation.resultRefs);
         if (call.isolation.materials) {
-          await accessMaterial(root.store.workspace, call.isolation.materials, { operation: 'list' });
+          await accessMaterial(executionDirectory(root), call.isolation.materials, { operation: 'list' });
           const allowed = this.capabilityToolCeiling(root, member, call);
           if (!allowed.some(name => ['glob','grep','read','read_image'].includes(name) && !this.capabilityPolicies.owner(name))) throw new Error('No eligible material operations');
         }
@@ -1598,7 +1600,7 @@ export class ModuleRuntime {
    * declared contract; the original path stays in the report for inspection. */
   async loadReportOutputs(root, reportPath) {
     if (typeof reportPath !== 'string' || !reportPath.trim()) throw new Error('submit_report reportPath must be a nonempty workspace-relative path');
-    const base = resolvePath(root.store.workspace ?? process.cwd());
+    const base = resolvePath(executionDirectory(root));
     const target = resolvePath(base, reportPath.replace(/^\.\//, ''));
     if (target !== base && !target.startsWith(base + sep)) throw new Error('submit_report reportPath escapes the workspace');
     let bytes;
@@ -2077,6 +2079,76 @@ export class ModuleRuntime {
       sessions: root.record.sessions.map(session => ({ id: session.id, role: session.role, instanceId: session.instanceId,
         ...(session.displayName ? { displayName: session.displayName } : {}) })),
       };
+  }
+  /** Work that should make DSH ask before archiving this Session. */
+  sessionActivity(sessionId) {
+    const id = String(sessionId);
+    const roots = new Set();
+    if (this.roots.has(id)) roots.add(id);
+    for (const member of this.members.values()) if (member.id === id) roots.add(member.rootId);
+    const items = [];
+    for (const rootId of roots) {
+      const root = this.roots.get(rootId);
+      if (!root) continue;
+      for (const call of root.record.moduleCalls.filter(call => !CALL_TERMINAL.has(call.status))) {
+        items.push({ id: call.id, label: `Slot Agents call ${call.status}` });
+      }
+      for (const delivery of root.record.deliveries.filter(delivery => DELIVERY_PENDING.has(delivery.state))) {
+        items.push({ id: delivery.id, label: `Slot Agents delivery ${delivery.state}` });
+      }
+      for (const member of this.members.values()) {
+        if (member.rootId === rootId && (member.busy || member.submitted || member.row?.agent?.status === 'running')) {
+          items.push({ id: member.id, label: `Slot Agents ${member.role} working` });
+        }
+      }
+    }
+    return items;
+  }
+  /**
+   * Stop work owned by Slot Agents before DSH archives or permanently deletes
+   * the Session. Role Sessions are ordinary top-level Sessions, so DSH's
+   * native deletion set does not include them; the plugin must release them.
+   * Task records remain for audit, and the root is marked user-paused so a
+   * later restore never replays queued work without an explicit resume.
+   */
+  async stopSessions(sessionIds, reason = 'Session stopped') {
+    const ids = new Set(sessionIds.map(String));
+    const targets = new Set();
+    for (const id of ids) if (this.roots.has(id)) targets.add(id);
+    for (const member of this.members.values()) if (ids.has(member.id)) targets.add(member.rootId);
+    for (const root of this.roots.values()) if (ids.has(root.id)) targets.add(root.id);
+    if (!targets.size) return [];
+    for (const rootId of targets) {
+      const root = this.roots.get(rootId);
+      if (!root) continue;
+      root.record.userPaused = true;
+      root.record.userPausedAt = Date.now();
+      try { root.coordinator?.row?.agent?.cancel?.({ kind: 'hook', reason }); } catch { /* best effort */ }
+    }
+    for (const member of this.members.values()) {
+      if (!targets.has(member.rootId)) continue;
+      try { member.row?.agent?.cancel?.({ kind: 'hook', reason }); } catch { /* best effort */ }
+    }
+    const outcomes = await Promise.allSettled([...targets].map(rootId => this.serial(rootId, async () => {
+      const root = this.roots.get(rootId);
+      if (!root) return;
+      await this.save(root);
+      const seats = [...this.members.values()].filter(member => member.rootId === rootId);
+      const disposed = await Promise.allSettled(seats.map(member => member.row?.dispose?.()));
+      const failed = disposed.filter(result => result.status === 'rejected').map(result => result.reason);
+      if (failed.length) throw new AggregateError(failed, 'Slot Agents role cleanup failed while stopping a Session');
+      await root.coordinator?.row?.dispose?.();
+      await root.store.close();
+      for (const member of seats) {
+        this.members.delete(member.id);
+        this.roleSessionIds.delete(member.id);
+      }
+      this.roots.delete(rootId);
+    })));
+    const failed = outcomes.filter(result => result.status === 'rejected').map(result => result.reason);
+    if (failed.length === 1) throw failed[0];
+    if (failed.length) throw new AggregateError(failed, 'Slot Agents could not stop every affected Session');
+    return [...targets];
   }
   dispose() {
     if (this.disposal) return this.disposal;

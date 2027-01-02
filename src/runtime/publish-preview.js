@@ -4,6 +4,7 @@ import { ROLE } from '../core/roles.js';
 import { workAssignments } from './assignments.js';
 import { callHeld } from './task-control.js';
 import { artifactPath } from './delivery-view.js';
+import { executionDirectory } from './workspace-scope.js';
 
 const localPath = (base, value) => {
   if (typeof value !== 'string' || !value.trim() || /[\x00-\x1f<>]|^[/\\]{2}/u.test(value)) return null;
@@ -28,7 +29,7 @@ export async function publishPreview(runtime, root, member, args) {
   if (member.role !== ROLE.Supervisor || member.assignment?.purpose !== 'call' || member.instanceId !== call.instanceId ||
       call.ownerId !== root.id || call.parentCallId || call.status !== 'running' || call.pendingReport ||
       root.record.paused || root.record.userPaused || callHeld(root, call)) throw new Error('publish_preview requires a running root-owned Supervisor call');
-  const base = root.store.workspace;
+  const base = executionDirectory(root);
   const path = localPath(base, args.path);
   if (!path || !declared(root, call, base, path)) throw new Error('Preview must name a workspace file declared in this call’s work or direct child artifacts');
   const version = field(args.version, 'version', 60);

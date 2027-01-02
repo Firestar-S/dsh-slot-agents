@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.12.0 - 2027-01-02
+
+- 兼容目标切换到 DSH `0.4.0-rc.2`。移除已不存在的 `timer` 注入，新增 `sessionData` 依赖，并更新 `engines.dsh` 与安装说明；0.8.x 保留为 DSH 0.3 版本线。
+- 复制角色上下文改用 `sessionData.create` 准备 seed 与继承边界，再通过 `agents.createFromData` 启动 Agent。DSH 0.4 不再从 `agents.create` 读取顶层 `seed`/`inheritedEventCount`。
+- 根记录与资料库改为从 Workspace 的目录环境解析稳定位置，并保留 Session 当前 `cwd` 作为文件操作、报告和权限的实际工作目录；历史读取按根记录的精确 Session 集合确定范围，不再用 `cwd` 过滤或拒绝目录已移动的会话。
+- 接入 `workspace/session-activity` 与 `workspace/session-stop`：归档前声明运行中的调用、投递和角色，停止时取消并释放角色句柄、关闭本地根存储并标记用户暂停。根 Session 被 DSH 永久删除时仍保留独立角色会话和签名审计记录，不静默删除。
+- 在角色创建阶段写入显式 `team/mode:false`，避免 0.4 的新会话 Team 默认值给角色注入 Team 政策；原生 Coordinator 根保留自己的 Team 选择。
+- 默认拒绝与 DSH `session-auto-resume` 同时启用。角色是普通顶层 Session，自动续跑会绕过 Slot Agents 对不确定结果的保护；只有显式设置 `allowUnsafeSessionAutoResume: true` 才放行。
+- 修复 DSH 0.4 下根会话审批策略设为 `never` 时 `permissionPresets.current()` 显示为 `custom`、导致只读角色也无法创建的问题：仅在存在明确审批覆盖时按根会话的实际沙箱模式恢复命名预设，并继续拒绝没有审批覆盖的任意 `custom` 组合。真实 Profile 验收覆盖了该场景。
+
 ## 0.11.0 - 2026-12-31
 
 - 工作台按话题展示需要关注、进行中及最近工作，支持固定、拆分、并入和历史检索。工作收尾后自动冷却；没有在途依赖的空闲组可退役，未验收的输出不会被自动接受。

@@ -1,6 +1,6 @@
 # Slot Agents
 
-[![npm](https://img.shields.io/npm/v/dsh-slot-agents)](https://www.npmjs.com/package/dsh-slot-agents) [![DSH](https://img.shields.io/badge/DSH-0.3.0--rc.2-3157CB)](#兼容性与已知边界) [![License: MIT](https://img.shields.io/badge/license-MIT-287856)](LICENSE)
+[![npm](https://img.shields.io/npm/v/dsh-slot-agents)](https://www.npmjs.com/package/dsh-slot-agents) [![DSH](https://img.shields.io/badge/DSH-0.4.0--rc.2-3157CB)](#兼容性与已知边界) [![License: MIT](https://img.shields.io/badge/license-MIT-287856)](LICENSE)
 
 中文 · [English](README.en.md) · [Firestar-S](https://github.com/Firestar-S) · [问题反馈](https://github.com/Firestar-S/dsh-slot-agents/issues)
 
@@ -12,11 +12,11 @@
 
 ## 快速安装
 
-目标环境为 **DSH `0.3.0-rc.2` Web**，Node.js 至少 `24.22.3`，同时须满足 DSH 自身要求。以下命令以 `demo` 为例，请换成你实际使用的 profile，任选一种安装方式。
+目标环境为 **DSH `0.4.0-rc.2` Web**，Node.js 至少 `24.22.3`，同时须满足 DSH 自身要求。以下命令以 `demo` 为例，请换成你实际使用的 profile，任选一种安装方式。
 
 ```sh
 # 从 GitHub Releases 下载本版安装包后，在下载目录执行
-dsh plugin --profile demo add ./dsh-slot-agents-0.11.0.tgz
+dsh plugin --profile demo add ./dsh-slot-agents-0.12.0.tgz
 
 # 开发试用：替换为本机源码目录的绝对路径
 dsh plugin --profile demo add /absolute/path/to/dsh-slot-agents
@@ -238,7 +238,10 @@ npm run verify
 
 ## 兼容性与已知边界
 
-- `engines.dsh` 声明为 `^0.3.0-rc.2`，不包括 `0.4.x`。版本匹配不等于实测兼容；后续 DSH 版本如调整 Host API，可能需要更新插件。
+- `engines.dsh` 声明为 `^0.4.0-rc.2`，不包括 `0.3.x` 或 `0.5.x`。`0.8.x` 继续服务 DSH 0.3；`0.12.x` 以 0.4 的新会话创建、Workspace 和生命周期接口为基础，不做跨两条版本线的同一安装包兼容。
+- **DSH 自动续跑不能直接与 Slot Agents 混用。** 角色是普通顶层 Session，会被 `session-auto-resume` 标记；该实验 bundle 的自动恢复可能绕过 Slot Agents 对“不确定结果”的保护。插件默认拒绝在已加载该服务的配置档中启用；只有明确接受风险并设置 `allowUnsafeSessionAutoResume: true` 才放行。建议保持该 bundle 关闭。
+- **Team 默认模式不会应用到 Slot Agents 角色。** 新角色通过前置的 `agent/created` 监听器先于 Team 默认逻辑显式写入 `team/mode:false`，即使宿主把 Team 设为新根会话默认值，也不会给角色注入 Team 政策。原生 Coordinator 根会话的 Team 选择不受 Slot Agents 接管。
+- **归档与永久删除需要释放角色。** 插件会声明运行中的任务、在 DSH 请求时取消角色并释放句柄，将对应根记录标记为用户暂停。DSH 归档/删除 Coordinator 不会自动删除 Slot Agents 的独立角色 Session 或签名任务记录；它们按审计资料保留，恢复任务前需要显式恢复并检查缺失的角色会话。
 - 工作台需要 DSH Web。headless 环境会注册 `/module-load`、`/module-status` 和 `/module-off` 命令。这里不承诺 Desktop、Windows 或 macOS 的完整兼容性。
 - 只支持当前 native module 定义；旧 workflow/employee/roster 会话不会就地迁移。如遇 legacy runtime 提示，请保留原记录并新建会话。
 - 不做通用任务调度器的外部副作用回滚，也不把“调用成功”等同于“人类已经接受结果”。

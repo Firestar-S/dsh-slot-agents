@@ -318,6 +318,29 @@ export class HostAdapter {
     row.agent.session.append('sandbox/mode', { mode: 'read-only', source: 'delegation' });
   }
 
+  /**
+   * DSH derives `custom` from a named permission preset when an approval
+   * override (not the sandbox) differs. Roles use approval=never, so recover
+   * the root's effective named sandbox mode only when an explicit approval
+   * override explains `custom`/`auto`. Never guess from an arbitrary custom
+   * bundle that has no such override.
+   */
+  _rootPreset(rootAgent) {
+    const permissions = this.ctx.permissionPresets;
+    const current = permissions?.current?.(rootAgent.session);
+    if (current && !['custom', 'auto'].includes(current)) return current;
+    const events = rootAgent.session.snapshotEvents?.() ?? [];
+    const modes = ['read-only', 'workspace-write', 'danger-full-access'];
+    const recorded = [...events].reverse().find(event => event.type === 'permission/preset')?.data?.preset;
+    const observedSandbox = [...events].reverse().find(event => event.type === 'sandbox/mode')?.data?.mode;
+    if (modes.includes(recorded) && (!observedSandbox || observedSandbox === recorded)) return recorded;
+    const approval = this.ctx.approval?.overrideOf?.(rootAgent.session);
+    if (approval === undefined) return current;
+    const resolved = this.ctx.get?.('sandboxPolicy')?.resolve?.({ session: rootAgent.session })?.mode;
+    const sandbox = resolved ?? observedSandbox;
+    return modes.includes(sandbox) ? sandbox : current;
+  }
+
   // One grant may be in use by several instances and live roots. The guard
   // also rechecks the table, including across a concurrent create/resume.
   refreshPosition(key) {
@@ -346,7 +369,7 @@ export class HostAdapter {
     if (row.options.contextSnapshot) {
       const permissions = this.ctx.permissionPresets;
       if (typeof copiedPreset !== 'string' || !copiedPreset || ['custom', 'auto'].includes(copiedPreset) || !permissions?.current || !rootAgent?.session) throw new Error('Copied role permission preset is unavailable or unsafe');
-      if (permissions.current(rootAgent.session) !== copiedPreset) throw new Error('Source role permission preset differs from the current root; refusing to widen or change copied permissions');
+      if (this._rootPreset(rootAgent) !== copiedPreset) throw new Error('Source role permission preset differs from the current root; refusing to widen or change copied permissions');
       const bundle = row.options.contextSnapshot.permissionBundle;
       if (!['read-only', 'workspace-write', 'danger-full-access'].includes(bundle?.sandbox)) throw new Error('Copied role sandbox cannot be verified');
       if (bundle.sandbox) {
@@ -364,7 +387,7 @@ export class HostAdapter {
     if (!permissions || !rootAgent?.session || !row.agent.session) {
       throw new Error('native tool inheritance requires root session permissionPresets');
     }
-    const preset = permissions.current(rootAgent.session);
+    const preset = this._rootPreset(rootAgent);
     // No fabricated default, auto selection, or escalation for an unmatched bundle.
     if (preset === 'custom' || preset === 'auto') {
       throw new Error(`cannot safely inherit ${preset} permission preset; select a concrete preset first`);
@@ -618,19 +641,30 @@ export class HostAdapter {
         };
         if (resume && options.contextSnapshot) throw new Error('Context seeding requires a fresh role session, not resume');
         const context = options.contextSnapshot ? this._contextSeed(options.contextSnapshot) : null;
-        row.handle = resume
-          ? await this.ctx.agents.resume({ ...shared, resumeSessionId: row.id })
-          : await this.ctx.agents.create({
-            ...shared, sessionId: row.id,
-            ...(context ?? {}),
-            meta: {
-              ...(options.rootAgent?.session?.header?.cwd === undefined ? {} : { cwd: options.rootAgent.session.header.cwd }),
-              isSeeded: Boolean(context),
-              ...(options.presetId === undefined ? {} : { agentPreset: options.presetId }),
-            },
-            // Explicit role-history snapshots only; never inherit the root's history
-            // or attach parentAgent/parentSession/origin/catalog ownership.
+        const meta = {
+          ...(options.rootAgent?.session?.header?.cwd === undefined ? {} : { cwd: options.rootAgent.session.header.cwd }),
+          isSeeded: Boolean(context),
+          ...(options.presetId === undefined ? {} : { agentPreset: options.presetId }),
+        };
+        if (resume) {
+          row.handle = await this.ctx.agents.resume({ ...shared, resumeSessionId: row.id });
+        } else if (context) {
+          // DSH 0.4 no longer accepts seed/inheritedEventCount on agents.create.
+          // Prepare the canonical Session data first, then transfer ownership
+          // to the Agent factory through createFromData.
+          if (typeof this.ctx.sessionData?.create !== 'function' ||
+              typeof this.ctx.agents.createFromData !== 'function') {
+            throw new Error('Host cannot seed role history: sessionData.create and agents.createFromData are required');
+          }
+          const data = await this.ctx.sessionData.create(row.id, meta, {
+            seed: context.seed,
+            inheritedEventCount: context.inheritedEventCount,
+            ...(options.signal === undefined ? {} : { signal: options.signal }),
           });
+          row.handle = await this.ctx.agents.createFromData(data, shared);
+        } else {
+          row.handle = await this.ctx.agents.create({ ...shared, sessionId: row.id, meta });
+        }
         factorySettled();
         if (row.disposed) {
           // Cleanup waits for factory ownership before draining the late handle;

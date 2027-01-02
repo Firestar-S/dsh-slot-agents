@@ -8,7 +8,7 @@ import { ModuleRuntime } from '../../src/runtime/module-runtime.js';
 import { ModuleStore } from '../../src/runtime/module-store.js';
 import { createExecutionPlan } from '../../src/module/execution-plan.js';
 
-async function fixture(t, { preset = 'other', existing = false } = {}) {
+async function fixture(t, { preset = 'other', existing = false, services = {} } = {}) {
   const workspace = await mkdtemp(join(tmpdir(), 'module-plugin-test-'));
   assert.equal(resolve(workspace), workspace);
   assert.equal(workspace.startsWith(join(tmpdir(), 'module-plugin-test-')), true);
@@ -18,15 +18,27 @@ async function fixture(t, { preset = 'other', existing = false } = {}) {
   if (existing) agents.set(agent.id, agent);
   const ctx = {
     storageDomain: { async open() { return domain; } },
-    on(name, fn) { if (!listeners.has(name)) listeners.set(name, []); listeners.get(name).push(fn); return () => {}; },
+    on(name, fn, options = {}) { if (!listeners.has(name)) listeners.set(name, []); listeners.get(name).push({ fn, options }); return () => {}; },
     effect(fn) { const dispose = fn(); effects.push(dispose); return dispose; },
-    inject() {}, get() { return undefined; },
+    inject() {}, get(name) { return services[name]; },
     commands: { register(command) { commands.set(command.name, command); } },
     agents: { get: id => agents.get(id), list: () => [...agents.values()] },
     agentPresets: { async resolve() { return {}; }, async select(value, name) { value.session.header.agentPreset = name; } },
   };
   t.after(async () => { for (const dispose of effects.reverse()) await dispose?.(); await rm(workspace, { recursive: true, force: true }); });
-  return { workspace, agent, agents, ctx, commands, requests, async emit(name, ...args) { for (const fn of listeners.get(name) ?? []) await fn(...args); } };
+  return { workspace, agent, agents, ctx, commands, requests, services,
+    async emit(name, ...args) {
+      const rows = [...(listeners.get(name) ?? [])].sort((a, b) => Number(b.options?.prepend === true) - Number(a.options?.prepend === true));
+      for (const row of rows) await row.fn(...args);
+    },
+    async waterfall(name, request, terminal = async () => []) {
+      let next = terminal;
+      for (const row of [...(listeners.get(name) ?? [])].reverse()) {
+        const fn = row.fn, previous = next;
+        next = () => fn(request, previous);
+      }
+      return next();
+    } };
 }
 
 test('native default root has structural roles, execution policy and no package dependency', () => {
@@ -38,6 +50,8 @@ test('native default root has structural roles, execution policy and no package 
   assert.deepEqual(module.positions.worker.tools.allow, ['read', 'glob', 'grep', 'write', 'edit', 'bash']);
   assert.deepEqual(module.uses, {});
   assert.equal(inject.includes('storageDomain'), true);
+  assert.equal(inject.includes('sessionData'), true);
+  assert.equal(inject.includes('timer'), false, 'DSH 0.4 removed the timer service key');
 });
 
 test('plugin registers only minimal native commands and closes real lifecycle', async (t) => {
@@ -141,4 +155,75 @@ for (const active of [false, true]) test(`startup discovery is nonblocking; back
   }
   assert.equal(count, 1);
   runtime.roots.clear();
+});
+
+test('DSH session-auto-resume is refused unless the profile explicitly accepts the risk', async t => {
+  const refused = await fixture(t, { services: { sessionAutoResume: {} } });
+  await assert.rejects(apply(refused.ctx), /session-auto-resume/);
+  assert.equal(refused.services.sessionAutoResume !== undefined, true);
+  const accepted = await fixture(t, { services: { sessionAutoResume: {} } });
+  await apply(accepted.ctx, { allowUnsafeSessionAutoResume: true });
+  assert.ok(currentRuntime());
+});
+
+test('role creation records an explicit Team opt-out before the new root default can apply', async t => {
+  const h = await fixture(t);
+  await apply(h.ctx);
+  const runtime = currentRuntime();
+  runtime.isRoleSession = id => id === 'role-1';
+  const appended = [], flushed = [];
+  h.services.agentTeams = {};
+  h.services.sessions = { async flush(session) { flushed.push(session.id); } };
+  const agent = { id: 'role-1', session: { id: 'role-1', append(type, data) { appended.push([type, data]); } } };
+  await h.emit('agent/created', { agent });
+  assert.deepEqual(appended, [['team/mode', { enabled: false }]]);
+  assert.deepEqual(flushed, ['role-1']);
+});
+
+test('workspace archive/delete seams report Slot Agents work and release affected sessions', async t => {
+  const h = await fixture(t);
+  await apply(h.ctx);
+  const runtime = currentRuntime();
+  runtime.sessionActivity = id => id === 'root' ? [{ id: 'call-1', label: 'Slot Agents call running' }] : [];
+  const stopped = [];
+  runtime.stopSessions = async (ids, reason) => { stopped.push({ ids, reason }); };
+  const activities = await h.waterfall('workspace/session-activity', { sessionId: 'root' }, async () => [{ kind: 'other', items: [] }]);
+  assert.equal(activities.some(activity => activity.kind === 'other'), true);
+  assert.equal(activities.some(activity => activity.kind === 'slot-agents'), true);
+  await h.emit('workspace/session-stop', { sessionIds: ['root', 'role-1'] });
+  assert.deepEqual(stopped, [{ ids: ['root', 'role-1'], reason: 'DSH session stopped' }]);
+});
+
+test('stopSessions cancels role work, closes the root store and pauses before a later restore', async t => {
+  const h = await fixture(t);
+  await apply(h.ctx);
+  const runtime = currentRuntime();
+  runtime.save = async () => {};
+  const calls = [], closed = [];
+  const role = {
+    id: 'role-1', rootId: 'root', role: 'Agent', busy: true,
+    row: {
+      agent: { status: 'running', cancel(cause) { calls.push(cause.reason); } },
+      async dispose() { calls.push('dispose-role'); },
+    },
+  };
+  const root = {
+    id: 'root',
+    record: { moduleCalls: [{ id: 'call-1', status: 'running' }], deliveries: [], userPaused: false },
+    coordinator: { row: { agent: { cancel(cause) { calls.push(cause.reason); } }, async dispose() { calls.push('dispose-root'); } } },
+    store: { async close() { closed.push('root'); } },
+  };
+  runtime.roots.set('root', root);
+  runtime.members.set(role.id, role);
+  runtime.roleSessionIds.add(role.id);
+  assert.deepEqual(runtime.sessionActivity('root'), [
+    { id: 'call-1', label: 'Slot Agents call running' },
+    { id: 'role-1', label: 'Slot Agents Agent working' },
+  ]);
+  await runtime.stopSessions(['role-1'], 'Session deleted');
+  assert.equal(root.record.userPaused, true);
+  assert.deepEqual(calls, ['Session deleted', 'Session deleted', 'dispose-role', 'dispose-root']);
+  assert.deepEqual(closed, ['root']);
+  assert.equal(runtime.roots.has('root'), false);
+  assert.equal(runtime.members.has('role-1'), false);
 });

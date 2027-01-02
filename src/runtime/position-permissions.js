@@ -5,6 +5,7 @@ import { conflict, unauthorized } from '../core/errors.js';
 import { normalizeExactRef } from '../module/ports.js';
 import { normalizeModuleSpec } from '../module/spec.js';
 import { sha256 } from '../store/canonical.js';
+import { executionDirectory } from './workspace-scope.js';
 
 const modes = ['read-only', 'workspace-write', 'danger-full-access'];
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -26,7 +27,7 @@ function requests(root, definition, ref) {
   const seats = Object.entries(definition.positions).filter(([, spec]) => spec.role === 'Agent' &&
     spec.permissions && spec.permissions.preset !== 'inherit');
   if (!seats.length) return [];
-  const workspace = workspaceOf(root.store.workspace);
+  const workspace = workspaceOf(executionDirectory(root));
   const moduleRef = ref ? normalizeExactRef(ref) : null;
   const definitionHash = sha256(definition);
   return seats.map(([position, spec]) => ({ workspace, moduleRef, definitionHash, position,
@@ -106,7 +107,7 @@ export class PositionPermissions {
   }
 
   async inspect(root, ref) {
-    const workspace = workspaceOf(root.store.workspace);
+    const workspace = workspaceOf(executionDirectory(root));
     const grants = [...this.table.entries()].filter(([, row]) => row.workspace === workspace).map(([key, row]) => ({ key, ...row }));
     if (!ref) return { workspace, grants };
     const rows = await this.publishedRequests(root, ref);
@@ -128,7 +129,7 @@ export class PositionPermissions {
   }
 
   async revoke(root, key) {
-    if (this.table.get(key)?.workspace !== workspaceOf(root.store.workspace)) throw conflict('授权不存在或不属于当前工作区');
+    if (this.table.get(key)?.workspace !== workspaceOf(executionDirectory(root))) throw conflict('授权不存在或不属于当前工作区');
     await this.table.delete(key);
   }
 }

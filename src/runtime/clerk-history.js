@@ -33,7 +33,7 @@ export class ClerkHistory {
   constructor(ctx, { workspace, rootId, sessionIds, since, now = Date.now, maxSessions = 200, maxMatches = 500 } = {}) {
     assert(typeof workspace === 'string' && workspace, 'History workspace required');
     const query = ctx.sessionQuery ?? ctx.get?.('sessionQuery');
-    assert(query && ['filterSessions', 'filterEvents', 'readEvent'].every(name => typeof query[name] === 'function'), 'History requires native sessionQuery filters and exact reads');
+    assert(query && ['filterEvents', 'readEvent'].every(name => typeof query[name] === 'function'), 'History requires native sessionQuery filters and exact reads');
     // A Set or a live provider: workstation history must never fall back to a
     // workspace-wide scan.
     assert(sessionIds instanceof Set || typeof sessionIds === 'function', 'Root session scope required');
@@ -58,8 +58,12 @@ export class ClerkHistory {
     assert(offset === 0, 'History continuation requires receiptId to preserve the frozen window');
     assert(typeof query === 'string' && query.length <= 12000, 'History query must be bounded text');
     const window = historyWindow({ from: from ?? this.since, to, now: this.now() });
-    const records = await this.query.filterSessions([{ kind: 'cwd', values: [this.workspace] }], signal);
-    const candidates = records.filter(record => record.header?.cwd && resolve(record.header.cwd) === this.workspace && this.inScope(record.header.id));
+    // Workspace membership in DSH 0.4 is independent of a Session's current
+    // directory. The durable root record already names the exact role/root
+    // Sessions that belong to this task; never re-scope them by cwd.
+    const allowed = typeof this.sessionIds === 'function' ? this.sessionIds() : this.sessionIds;
+    assert(allowed instanceof Set, 'History session scope is unavailable');
+    const candidates = [...allowed].map(sessionId => ({ header: { id: sessionId } }));
     const receipt = { id: randomUUID(), query, window, cards: [], seen: new Set(), reads: new Map(), totals: new Map(), errors: [], coverage: { scope: 'root-history', rootId: this.rootId, workspace: this.workspace, ...window, scannedSessions: 0, totalSessions: candidates.length, complete: candidates.length <= this.maxSessions, truncated: candidates.length > this.maxSessions } };
     for (const record of candidates.slice(0, this.maxSessions)) {
       if (signal?.aborted) throw signal.reason ?? new Error('History search aborted');
@@ -155,7 +159,7 @@ export class ClerkHistory {
     assert(card, 'History reference was not seen in this query');
     const observed = await this.query.readEvent({ sessionId, seq, before: 0, after: 0 }, signal);
     assert(this.inScope(sessionId), 'History session is outside the current root');
-    assert(observed.session?.id === sessionId && observed.session.cwd && resolve(observed.session.cwd) === this.workspace, 'History workspace mismatch');
+    assert(observed.session?.id === sessionId, 'History session identity mismatch');
     const event = observed.target;
     assert(event?.seq === seq && event.time === card.time && event.time >= receipt.window.from && event.time <= receipt.window.to && TYPES.includes(event.type), 'History event changed or is outside requested range');
     const text = eventText(event);

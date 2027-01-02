@@ -1,4 +1,5 @@
 import { accessMaterial } from './material-access.js';
+import { executionDirectory } from './workspace-scope.js';
 
 const native = { list: 'glob', read: 'read', search: 'grep', image: 'read_image' };
 const parameters = {
@@ -78,7 +79,7 @@ export function materialTool(root, member, grants = Object.values(native)) {
           catch (error) { failure = 'Material image requires an image-capable model and attachment store'; throw error; }
           check();
         }
-        const value = await accessMaterial(root.store.workspace, materials, { operation, path, query, offset, limit });
+        const value = await accessMaterial(executionDirectory(root), materials, { operation, path, query, offset, limit });
         check();
         if (!store) return value;
         const result = await saveImage(store, value);

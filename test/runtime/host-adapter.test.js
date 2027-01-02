@@ -21,7 +21,7 @@ function harness({ created, setupCreated, permission = 'workspace-write' } = {})
   const globals = new Map([['read', tool('read')], ['bash', tool('bash')], ['subagent', tool('subagent')]]);
   const effects = [];
   const contexts = new Map();
-  const calls = { create: [], resume: [], compose: [], mount: [], permission: [], restrict: [], reports: [], disposed: [] };
+  const calls = { create: [], resume: [], compose: [], mount: [], permission: [], restrict: [], reports: [], disposed: [], data: [], fromData: [] };
   const emit = (name, payload) => {
     for (const listener of [...(events.get(name) ?? [])]) listener(payload);
   };
@@ -122,9 +122,15 @@ function harness({ created, setupCreated, permission = 'workspace-write' } = {})
     return agent;
   };
   const rootAgent = makeAgent('root');
-  const run = async (options, resume) => {
+  const run = async (options, resume, data) => {
     const id = options.sessionId ?? options.resumeSessionId;
     const agent = makeAgent(id, 'unbound');
+    const meta = data?.meta ?? options.meta;
+    if (meta) {
+      agent.session.header = { ...agent.session.header, ...meta, isSeeded: Boolean(meta.isSeeded) };
+      agent.session.inheritedEventCount = data?.inheritedEventCount ?? 0;
+      if (data) agent.session.seed = data.seed;
+    }
     const handle = {
       agent, async dispose() {
         calls.disposed.push(id);
@@ -148,6 +154,14 @@ function harness({ created, setupCreated, permission = 'workspace-write' } = {})
     agents: {
       create(options) { calls.create.push(options); return run(options, false); },
       resume(options) { calls.resume.push(options); return run(options, true); },
+      createFromData(data, options) { calls.fromData.push({ data, options }); return run({ ...options, sessionId: data.id }, false, data); },
+    },
+    sessionData: {
+      async create(id, meta, options = {}) {
+        const data = { id, meta, seed: options.seed ?? [], inheritedEventCount: options.inheritedEventCount ?? 0, closed: false };
+        calls.data.push(data);
+        return data;
+      },
     },
     agentPresets: {
       composeFrom(child, parent) { calls.compose.push([child, parent]); child.state.preset = parent.state.preset; return parent.state.preset; },
@@ -265,16 +279,18 @@ test('role context snapshots capture exact canonical history and seed only a fre
   events[1].data.message.content[0].text = 'changed after observation';
   assert.equal(snapshot.seed[1].data.message.content[0].text, 'full old context');
   const row = await adapter.createRole(opts(h, 'Agent', { contextSnapshot: snapshot }));
-  const create = h.calls.create[0];
-  assert.equal(create.meta.isSeeded, true);
-  assert.equal(create.inheritedEventCount, 5);
-  assert.deepEqual(create.seed, snapshot.seed);
-  assert.equal(create.meta.parentSession, undefined);
-  assert.equal(create.parentAgent, undefined);
-  assert.equal(create.meta.origin, undefined);
+  const data = h.calls.data[0], transfer = h.calls.fromData[0];
+  assert.equal(data.meta.isSeeded, true);
+  assert.equal(data.inheritedEventCount, 5);
+  assert.deepEqual(data.seed, snapshot.seed);
+  assert.equal(data.meta.parentSession, undefined);
+  assert.equal(data.meta.origin, undefined);
+  assert.equal(transfer.data, data);
+  assert.equal(transfer.options.seed, undefined);
+  assert.equal(transfer.options.meta, undefined);
   assert.equal(row.agent.messages.length, 0, 'seeding does not followup or execute history');
   snapshot.seed[1].data.message.content[0].text = 'snapshot changed';
-  assert.equal(create.seed[1].data.message.content[0].text, 'full old context');
+  assert.equal(data.seed[1].data.message.content[0].text, 'full old context');
   await adapter.dispose();
 });
 
@@ -303,8 +319,9 @@ test('role context seed rejects invalid snapshots and resume seeding, but permit
   h.rootAgent.session.snapshotEvents = () => [{ type: 'sandbox/mode', data: { mode: 'workspace-write' } }];
   assert.deepEqual(snapshot.seed, []);
   const row = await adapter.createRole(opts(h, 'Reviewer', { contextSnapshot: snapshot }));
-  assert.equal(h.calls.create[1].inheritedEventCount, 0);
-  assert.equal(h.calls.create[1].meta.isSeeded, true);
+  assert.equal(h.calls.data.at(-1).inheritedEventCount, 0);
+  assert.equal(h.calls.data.at(-1).meta.isSeeded, true);
+  assert.equal(h.calls.fromData.at(-1).data, h.calls.data.at(-1));
   assert.equal(row.agent.messages.length, 0);
   await assert.rejects(adapter.createRole(opts(h, 'Agent', { contextSnapshot: { ...snapshot, inheritedEventCount: 1 } })), /prefix/);
   await assert.rejects(adapter.resumeRole(opts(h, 'Provisioner', { contextSnapshot: snapshot })), /fresh role/);
@@ -330,6 +347,37 @@ test('copied roles retain source sandbox and reject permission preset or sandbox
   await assert.rejects(adapter.createRole(opts(h, 'Provisioner', { contextSnapshot: snapshot })), /sandbox differs/);
   h.ctx.sessionQuery.readSession = async id => ({ session: { id }, events: [] });
   await assert.rejects(adapter.captureRoleContext('unknown-permissions'), /permission preset/);
+  await adapter.dispose();
+});
+
+test('role inheritance recovers a recorded named preset when approval makes the root appear custom', async () => {
+  const h = harness(), adapter = new HostAdapter(h.ctx);
+  h.rootAgent.session.permission = 'custom';
+  h.rootAgent.session.snapshotEvents = () => [
+    { type: 'permission/preset', data: { preset: 'workspace-write' } },
+    { type: 'sandbox/mode', data: { mode: 'workspace-write' } },
+  ];
+  const row = await adapter.createRole(opts(h, 'Agent', { nativeTools: ['read'] }));
+  assert.equal(h.calls.permission.at(-1)[1], 'workspace-write');
+  assert.equal(row.agent.session.permission, 'workspace-write');
+  await adapter.dispose();
+});
+
+test('role inheritance falls back to the effective sandbox only when an approval override explains custom', async () => {
+  const h = harness(), adapter = new HostAdapter(h.ctx);
+  h.rootAgent.session.permission = 'custom';
+  h.rootAgent.session.snapshotEvents = () => [{ type: 'sandbox/mode', data: { mode: 'workspace-write' } }];
+  h.ctx.approval = { overrideOf: () => 'never' };
+  const row = await adapter.createRole(opts(h, 'Agent', { nativeTools: ['read'] }));
+  assert.equal(row.agent.session.permission, 'workspace-write');
+  await adapter.dispose();
+});
+
+test('role inheritance never upgrades an arbitrary custom root to a writable preset', async () => {
+  const h = harness(), adapter = new HostAdapter(h.ctx);
+  h.rootAgent.session.permission = 'custom';
+  h.rootAgent.session.snapshotEvents = () => [{ type: 'sandbox/mode', data: { mode: 'workspace-write' } }];
+  await assert.rejects(adapter.createRole(opts(h, 'Agent', { nativeTools: ['read'] })), /cannot safely inherit custom/);
   await adapter.dispose();
 });
 
